@@ -152,6 +152,7 @@ only printed output comes back, so a sandbox never needs a network route to your
 |---|---|
 | Off (default) | Nothing runs; the assistant uses SQL only |
 | Remote runner | A different machine. It sees only the query results sent with each run |
+| E2B | A new VM per run, with outbound internet disabled |
 | This machine | **Nothing.** A subprocess with CPU, memory and time limits that can read the server's files, including the database and saved keys |
 
 The code is written by a model that has read your run names and log lines, which a training
@@ -169,6 +170,15 @@ docker run -p 8700:8700 -e MINI_MLOP_SANDBOX_TOKEN=a-long-random-secret mini-mlo
 or without Docker: `MINI_MLOP_SANDBOX_TOKEN=… python -m mini_mlop_server.sandbox_runner`. Then enter
 its URL and token in Settings. Put it behind HTTPS if it is reachable from the internet.
 
+**E2B.** Install the server with `pip install 'mini-mlop[e2b]'`, select E2B under
+Settings → Agent → Sandbox, and save your E2B API key. The key is encrypted with the other
+provider credentials. Leave Template blank for the default or enter a Linux template containing
+`python3` and coreutils. Include any analysis packages in the template. For a self-hosted E2B
+deployment, set `E2B_DOMAIN` on the server. Each run uploads the script and input files, reads
+bounded stdout/stderr and shuts down its VM. To run the live contract test, set
+`MINI_MLOP_TEST_E2B_KEY` (and optionally `MINI_MLOP_TEST_E2B_TEMPLATE`) in your test
+environment and run `pytest -q tests/test_e2b.py`.
+
 **Other sandbox providers.** A provider is one class with one method:
 
 ```python
@@ -179,8 +189,8 @@ class Sandbox:
 ```
 
 registered in `PROVIDERS` in `mini_mlop_server/sandbox.py`. An adapter for a vendor's sandbox API
-(Cloudflare, Modal, E2B and so on) implements `run()` with that vendor's calls and declares the
-settings fields it needs; the assistant and the settings page pick it up from the registry. None
-is shipped yet. The remote runner's protocol is two endpoints (`GET /health`, `POST /run`),
+(Cloudflare, Modal and so on) implements `run()` with that vendor's calls and declares the
+settings fields it needs; the assistant and the settings page pick it up from the registry.
+The remote runner's protocol is two endpoints (`GET /health`, `POST /run`),
 documented at the top of `mini_mlop_server/sandbox_runner.py`, for anyone who would rather
 implement the runner side on their platform.

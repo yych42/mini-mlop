@@ -110,13 +110,14 @@ anything. Set it up under **Settings → Assistant**:
 - **Model provider**: bring your own key. OpenRouter is the first supported provider; OpenAI,
   Anthropic and any OpenAI- or Anthropic-compatible endpoint use the same code path.
 - **Code sandbox** (optional): lets the assistant run Python for real statistics. Sandboxes are
-  swappable behind one small interface; a remote runner you deploy yourself and an unisolated
-  local option are included.
+  swappable behind one small interface: E2B (optional SDK), a remote runner you deploy yourself,
+  and an unisolated local option.
 - Your question and the data the assistant looks up are sent to the provider you choose. Saved
   provider keys are encrypted; set `MINI_MLOP_SECRET_KEY` on the server.
 
 Status: the assistant and MCP endpoint are covered by tests that play the provider and client
-locally. They have not yet been run against a live provider or a third-party MCP client from this
+locally. The E2B sandbox adapter has also been exercised against a real E2B deployment. The
+assistant has not yet been run against a live model provider or a third-party MCP client from this
 repository.
 
 ## Documentation

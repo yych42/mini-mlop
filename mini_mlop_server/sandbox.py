@@ -20,6 +20,7 @@ A provider is a class with that one method, registered in PROVIDERS. Shipped:
               (a container on Fly, Railway, Modal, Cloud Run, a spare box...).
               The isolation is that it is a different machine with no access
               to this server's database or keys.
+  * "e2b"   — a new network-isolated E2B VM for each call.
   * "local" — a subprocess on this machine. Resource-limited but NOT
               isolated: the code can read whatever the server can.
 
@@ -91,6 +92,10 @@ def _tail(path):
             data = f.read(MAX_OUTPUT + 1)
     except OSError:
         return ""
+    return _output_text(data)
+
+
+def _output_text(data):
     text = data[:MAX_OUTPUT].decode("utf-8", "replace")
     return text + ("\n… output truncated" if len(data) > MAX_OUTPUT else "")
 
@@ -237,7 +242,77 @@ class HttpSandbox(Sandbox):
         }
 
 
-PROVIDERS = {"http": HttpSandbox, "local": LocalSandbox}
+class E2BSandbox(Sandbox):
+    label = "E2B"
+    isolation = "A fresh E2B VM per run, with outbound internet disabled."
+    fields = (("e2b_api_key", "E2B API key", True), ("template", "Template (optional)", False))
+
+    def run(self, code, files=None, timeout=DEFAULT_TIMEOUT):
+        files = files or {}
+        check_files(files)
+        timeout = clamp_timeout(timeout)
+        key = self.config.get("e2b_api_key")
+        if not key:
+            raise SandboxError("set an E2B API key in Settings")
+        try:
+            from e2b import CommandExitException, Sandbox as VM, TimeoutException
+        except ImportError:
+            raise SandboxError("install the optional mini-mlop[e2b] dependency on the server") from None
+
+        started = time.monotonic()
+        vm = None
+        work = "/tmp/mini-mlop"
+        try:
+            vm = VM.create(
+                template=self.config.get("template") or None,
+                api_key=key,
+                domain=os.environ.get("E2B_DOMAIN") or None,
+                allow_internet_access=False,
+                timeout=timeout + 120,
+            )
+            vm.files.write_files([
+                {"path": f"{work}/main.py", "data": code},
+                *({"path": f"{work}/{name}", "data": data} for name, data in files.items()),
+            ])
+            timed_out = False
+            try:
+                exit_code = vm.commands.run(
+                    "ulimit -f 262144 && exec python3 -I main.py >.stdout 2>.stderr",
+                    cwd=work, timeout=timeout, request_timeout=timeout + 15,
+                ).exit_code
+            except CommandExitException as exc:
+                exit_code = exc.exit_code
+            except TimeoutException:
+                exit_code, timed_out = None, True
+
+            # The SDK transports text. Encode the bounded prefixes so invalid UTF-8
+            # and multibyte characters at the cutoff behave like the local runner.
+            captured = vm.commands.run(
+                f"head -c {MAX_OUTPUT + 1} .stdout | base64; "
+                f"head -c {MAX_OUTPUT + 1} .stderr | base64 >&2",
+                cwd=work, timeout=10,
+            )
+            return {
+                "stdout": _output_text(base64.b64decode(captured.stdout)),
+                "stderr": _output_text(base64.b64decode(captured.stderr)),
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+        except Exception:
+            # SDK transport exceptions may contain the request or credentials.
+            raise SandboxError("E2B could not complete the run; check the API key and template") from None
+        finally:
+            if vm is not None:
+                failed = sys.exc_info()[0] is not None
+                try:
+                    vm.kill()
+                except Exception:
+                    if not failed:
+                        raise SandboxError("could not confirm E2B sandbox cleanup; its TTL still applies") from None
+
+
+PROVIDERS = {"http": HttpSandbox, "e2b": E2BSandbox, "local": LocalSandbox}
 
 
 def make(config):
