@@ -7,7 +7,7 @@ over query results. It cannot change or delete anything.
 Configuration lives in the `settings` table under "agent":
 
     {"llm": {"provider", "base_url", "api_key", "model"},
-     "sandbox": {"provider", "url", "token"},
+     "sandbox": {"provider", ...provider-specific fields},
      "daily_token_limit": int}
 """
 
@@ -29,7 +29,7 @@ MAX_SANDBOX_ROWS = 50_000
 DEFAULT_DAILY_TOKENS = 2_000_000
 MAX_HISTORY_CHARS = 400_000
 
-SECRET_FIELDS = (("llm", "api_key"), ("sandbox", "token"))
+SECRET_FIELDS = (("llm", "api_key"), ("sandbox", "token"), ("sandbox", "e2b_api_key"))
 
 
 class AgentError(Exception):

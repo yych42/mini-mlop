@@ -25,6 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+e2b = ["e2b>=2.46,<3"]
 media = ["numpy", "pillow", "soundfile"]  # mlop.Image / mlop.Audio from arrays
 gpu = ["nvidia-ml-py"]                    # already a dependency on Linux and Windows; kept for old install lines
 full = ["numpy", "pillow", "soundfile", "nvidia-ml-py"]
