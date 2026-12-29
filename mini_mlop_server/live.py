@@ -18,6 +18,7 @@ Events, each a JSON object with "type" and "run":
   logs     {}                 console lines arrived
   run      {}                 status, series list, graph or alerts changed,
                               or (for a project) a run was created or deleted
+  rewind   {"step": N}        steps past N were discarded; drop cached data and reload
   resync   {}                 events were dropped; fetch the current state
 """
 

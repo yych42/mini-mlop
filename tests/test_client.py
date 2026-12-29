@@ -374,3 +374,221 @@ def test_query_command(server, tmp_path):
     assert "cli      one" in cli("SELECT project, name FROM runs").stdout
     refused = cli("DELETE FROM runs")
     assert refused.returncode != 0 and refused.stderr.startswith("mini-mlop: ")
+
+
+def test_resume_from_checkpoint_rewinds_and_continues(server, api, tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("PIL")
+
+    # Initial segment runs to step 80 with metrics, table, histogram, and media.
+    run1 = start(server, tmp_path, name="ckpt-run", config={"lr": 1e-3, "epochs": 10})
+    assert not run1.resumed
+    rng = np.random.default_rng(1)
+    for step in range(1, 81):
+        payload = {"train/loss": 100.0 - step}
+        if step in (75, 78):
+            payload["eval/table"] = mlop.Table(data=[[step]], columns=["step"])
+            payload["dist/w"] = mlop.Histogram(rng.normal(size=100), bins=8)
+            payload["notes"] = mlop.Text(f"at step {step}")
+        run1.log(payload, step=step)
+    run1.finish(code=1)  # simulate failure after step 80
+    run_id = run1.id
+    assert api.get(f"/api/runs/{run_id}")[1]["status"] == "FAILED"
+
+    # Resume from checkpoint-75 without passing name (preserves original name) and lower lr.
+    run2 = start(
+        server,
+        tmp_path,
+        id=run_id,
+        resume="must",
+        resume_step=75,
+        config={"lr": 5e-4},
+    )
+    assert run2.id == run_id and run2.resumed is True
+    assert run2.settings._op_name == "ckpt-run"
+    assert run2.config == {"lr": 5e-4, "epochs": 10}
+    # Auto-increment continues from 76 without passing explicit step=.
+    for expected_step in range(76, 101):
+        payload = {"train/loss": 500.0 + expected_step}
+        if expected_step == 80:
+            payload["eval/table"] = mlop.Table(data=[[800]], columns=["step"])
+            payload["notes"] = mlop.Text("resumed step 80")
+        run2.log(payload)
+    run2.finish()
+
+    info = api.get(f"/api/runs/{run_id}")[1]
+    assert info["status"] == "COMPLETED"
+    assert info["name"] == "ckpt-run"
+    assert info["config"] == {"lr": 5e-4, "epochs": 10}
+    assert len(info["resumes"]) == 1
+    assert info["resumes"][0]["rewind_step"] == 75
+    assert info["resumes"][0]["config_diff"] == {"lr": {"from": 1e-3, "to": 5e-4}}
+
+    m = api.get(f"/api/runs/{run_id}/metrics?name=train/loss")[1]["train/loss"]
+    assert m["x"] == list(range(1, 101)) and m["count"] == 100
+    assert m["y"][74] == 25.0  # step 75 from run1
+    assert m["y"][75] == 576.0  # step 76 from run2 (replaced old 76)
+    assert m["y"][99] == 600.0  # step 100 from run2
+
+    tbl = api.get(f"/api/runs/{run_id}/data?name=eval/table")[1]
+    assert [e["step"] for e in tbl["entries"]] == [75, 80]
+    assert tbl["entries"][1]["data"]["table"] == [[800]]
+
+    hist = api.get(f"/api/runs/{run_id}/data?name=dist/w")[1]
+    assert [e["step"] for e in hist["entries"]] == [75]
+
+    notes = api.get(f"/api/runs/{run_id}/files?name=notes")[1]["files"]
+    assert [f["step"] for f in notes] == [75, 80]
+    assert api.get(f"/api/files/{notes[-1]['id']}", raw=True)[1] == b"resumed step 80"
+
+
+def test_resume_allow_with_string_id_and_step_relog(server, api, tmp_path):
+    # First launch creates the run with client_id="job-42".
+    run1 = start(server, tmp_path, name="job", id="job-42", resume="allow", config={"a": 1})
+    assert not run1.resumed
+    for s in range(1, 11):
+        run1.log({"loss": float(s)}, step=s)
+    run1.finish()
+
+    # Second launch with the same call resumes and rewinds to step 5, then re-logs step 5..12.
+    run2 = start(server, tmp_path, name="job", id="job-42", resume="allow", resume_step=5)
+    assert run2.resumed and run2.id == run1.id
+    assert run2.config == {"a": 1}
+    for s in range(5, 13):
+        run2.log({"loss": float(s) * 100}, step=s)
+    run2.finish()
+
+    m = api.get(f"/api/runs/{run1.id}/metrics?name=loss")[1]["loss"]
+    assert m["x"] == list(range(1, 13)) and m["count"] == 12
+    assert m["y"][3] == 4.0 and m["y"][4] == 500.0 and m["y"][11] == 1200.0
+
+
+def test_resume_without_project_or_resume_step_continues_auto_step(server, api, tmp_path):
+    run1 = start(server, tmp_path, name="auto-step")
+    for i in range(1, 6):
+        run1.log({"loss": float(i)})
+    run1.finish()
+
+    # Resume by numeric id without passing project= or resume_step=.
+    run2 = mlop.init(
+        dir=str(tmp_path / "client"),
+        id=run1.id,
+        resume="must",
+        settings={"url": server.url, "_auth": server.key, **FAST},
+    )
+    assert run2.resumed and run2.id == run1.id
+    assert run2.settings.project == "e2e" and run2.settings._op_name == "auto-step"
+    run2.log({"loss": 6.0})
+    run2.log({"loss": 7.0})
+    run2.finish()
+
+    m = api.get(f"/api/runs/{run1.id}/metrics?name=loss")[1]["loss"]
+    assert m["x"] == [1, 2, 3, 4, 5, 6, 7]
+    assert m["y"] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+
+def test_resume_rewinds_local_store_when_enabled(server, tmp_path):
+    import sqlite3
+
+    settings = {
+        "url": server.url,
+        "_auth": server.key,
+        **FAST,
+        "disable_store": False,
+        "store_aggregate_interval": 0.05,
+    }
+    run1 = mlop.init(dir=str(tmp_path / "client"), project="e2e", name="local", settings=settings)
+    for s in range(1, 6):
+        run1.log({"loss": float(s)}, step=s)
+    run1.finish()
+
+    run2 = mlop.init(
+        dir=str(tmp_path / "client"),
+        project="e2e",
+        id=run1.id,
+        resume="must",
+        resume_step=3,
+        settings=settings,
+    )
+    run2.log({"loss": 40.0}, step=4)
+    run2.finish()
+
+    db = sqlite3.connect(f"{run2.settings.get_dir()}/{run2.settings.store_db}")
+    try:
+        rows = db.execute("SELECT step, value FROM num WHERE key='loss' ORDER BY step").fetchall()
+    finally:
+        db.close()
+    assert rows == [(1, 1.0), (2, 2.0), (3, 3.0), (4, 40.0)]
+
+
+def test_resume_validation_and_server_errors(server, tmp_path):
+    with pytest.raises(ValueError, match="invalid resume mode"):
+        start(server, tmp_path, id="x", resume="sometimes")
+    with pytest.raises(ValueError, match="requires a run id"):
+        start(server, tmp_path, resume="must")
+    with pytest.raises(ValueError, match="resume_step requires resume"):
+        start(server, tmp_path, id="x", resume_step=5)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        start(server, tmp_path, id="x", resume="allow", resume_step=-1)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        start(server, tmp_path, id="x", resume="allow", resume_step=True)
+    with pytest.raises(ValueError, match="positive integer or non-empty string"):
+        start(server, tmp_path, id=0, resume="must")
+    with pytest.raises(ValueError, match="positive integer or non-empty string"):
+        start(server, tmp_path, id="   ", resume="allow")
+
+    # Server 404 when resume="must" points at missing run.
+    with pytest.raises(RuntimeError, match="could not resume a run"):
+        start(server, tmp_path, id=99999, resume="must")
+
+    # Server 409 when creating a duplicate client_id without resume.
+    r = start(server, tmp_path, id="unique-1", name="first")
+    r.finish()
+    with pytest.raises(RuntimeError, match="already exists"):
+        start(server, tmp_path, id="unique-1", name="second")
+
+
+def test_init_positional_args_and_resume_edge_cases(server, api, tmp_path):
+    settings = {"url": server.url, "_auth": server.key, **FAST}
+    # Positional (dir, project, name, config, settings) remains backwards compatible.
+    run1 = mlop.init(str(tmp_path / "client"), "e2e", "pos-run", {"lr": 0.1}, settings)
+    run1.log({"loss": 1.0}, step=0)
+    run1.log({"loss": 0.5}, step=1)
+    run1.finish()
+
+    # resume=True works as "allow", project="" is non-explicit, resume_step=0 continues at step 1.
+    run2 = mlop.init(
+        dir=str(tmp_path / "client"),
+        project="",
+        id=run1.id,
+        resume=True,
+        resume_step=0,
+        settings=settings,
+    )
+    assert run2.resumed and run2.id == run1.id and run2.settings.project == "e2e"
+    run2.log({"loss": 0.25})  # auto-increments from 0 -> 1
+    run2.finish()
+    m = api.get(f"/api/runs/{run1.id}/metrics?name=loss")[1]["loss"]
+    assert m == {"x": [0, 1], "y": [1.0, 0.25], "count": 2}
+
+    # resume="allow" + resume_step on initial run creation creates fresh run starting at step 0.
+    fresh = start(server, tmp_path, id="fresh-allow", resume="allow", resume_step=10)
+    assert not fresh.resumed
+    fresh.log({"loss": 0.9})
+    fresh.finish()
+    assert api.get(f"/api/runs/{fresh.id}/metrics?name=loss")[1]["loss"]["x"] == [1]
+
+    # resume=False refuses to reuse existing id.
+    with pytest.raises(RuntimeError, match="already exists"):
+        start(server, tmp_path, id="fresh-allow", resume=False)
+
+    # mode="noop" respects id and resume_step without talking to a server.
+    noop = mlop.init(
+        id="noop-1", resume="allow", resume_step=7, settings={"mode": "noop"}
+    )
+    assert noop.id == "noop-1" and noop._step == 7
+    noop.log({"loss": 0.1})
+    assert noop._step == 8
+    noop.finish()
+
+

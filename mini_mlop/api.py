@@ -35,18 +35,31 @@ def make_compat_trigger_v1(settings):
 
 
 def make_compat_start_v1(config, settings, info):
-    return json.dumps(
-        {
-            # "runId": settings._op_id,
-            "runName": settings._op_name,
-            "projectName": settings.project,
-            "config": json.dumps(config) if config is not None else None,
-            "loggerSettings": json.dumps(clean_dict(settings.to_dict())),
-            "systemMetadata": json.dumps(info) if info is not None else None,
-            "createdAt": settings.compat.get("createdAt"),
-            "updatedAt": settings.compat.get("updatedAt"),
-        }
-    ).encode()
+    project_name = settings.project
+    if (
+        not getattr(settings, "_project_explicit", True)
+        and getattr(settings, "_resume", None) in ("allow", "must")
+    ):
+        project_name = None
+    payload = {
+        "runName": settings._op_name,
+        "projectName": project_name,
+        "config": json.dumps(config) if config is not None else None,
+        "loggerSettings": json.dumps(clean_dict(settings.to_dict())),
+        "systemMetadata": json.dumps(info) if info is not None else None,
+        "createdAt": settings.compat.get("createdAt"),
+        "updatedAt": settings.compat.get("updatedAt"),
+    }
+    req_id = getattr(settings, "_request_id", None)
+    if req_id is not None:
+        payload["runId"] = req_id
+    resume = getattr(settings, "_resume", None)
+    if resume is not None:
+        payload["resume"] = resume
+    resume_step = getattr(settings, "_resume_step", None)
+    if resume_step is not None:
+        payload["resumeStep"] = resume_step
+    return json.dumps(payload).encode()
 
 
 def make_compat_status_v1(settings, trace=None):

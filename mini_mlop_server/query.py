@@ -33,8 +33,8 @@ MAX_VALUE_BYTES = 4 * 1024 * 1024  # largest string/blob a query may build
 # temp schema, so they shadow the raw tables for queries only.
 VIEWS = """
 CREATE TEMP VIEW runs AS
-    SELECT r.id, p.name AS project, r.name, r.status, r.stalled,
-           r.config, r.system, r.created_at, r.heartbeat_at, r.finished_at
+    SELECT r.id, p.name AS project, r.name, r.client_id, r.status, r.stalled,
+           r.config, r.system, r.resumes, r.created_at, r.heartbeat_at, r.finished_at
     FROM main.runs r JOIN main.projects p ON p.id = r.project_id;
 CREATE TEMP VIEW series AS
     SELECT run_id, name, kind FROM main.series;
@@ -60,8 +60,8 @@ CREATE TEMP VIEW files AS
 # may name those anything it likes, so the inner views carry a random name
 # chosen per connection and the catalog that would reveal it is unreadable.
 _SCOPED_SHAPES = {
-    "runs": "SELECT r.id, p.name AS project, r.name, r.status, r.stalled, "
-    "r.config, r.system, r.created_at, r.heartbeat_at, r.finished_at "
+    "runs": "SELECT r.id, p.name AS project, r.name, r.client_id, r.status, r.stalled, "
+    "r.config, r.system, r.resumes, r.created_at, r.heartbeat_at, r.finished_at "
     "FROM main.runs r JOIN main.projects p ON p.id = r.project_id "
     "WHERE p.name = mini_mlop_project()",
     "projects": "SELECT id, name, created_at FROM main.projects WHERE name = mini_mlop_project()",
@@ -94,10 +94,12 @@ TABLES = [
             ["id", "INTEGER", "run id; other tables refer to it as run_id"],
             ["project", "TEXT", "project name"],
             ["name", "TEXT", "run name"],
+            ["client_id", "TEXT", "caller-supplied string id unique within the project; may be NULL"],
             ["status", "TEXT", "RUNNING, COMPLETED, FAILED, TERMINATED or CANCELLED"],
             ["stalled", "INTEGER", "1 when a RUNNING run has stopped sending heartbeats"],
             ["config", "TEXT", "JSON object passed to init(config=...); may be NULL"],
             ["system", "TEXT", "JSON: host, python, git and hardware details; may be NULL"],
+            ["resumes", "TEXT", "JSON array of resume events (time, rewind_step, config_diff); may be NULL"],
             ["created_at", "INTEGER", "start time"],
             ["heartbeat_at", "INTEGER", "last sign of life"],
             ["finished_at", "INTEGER", "end time; NULL while running"],

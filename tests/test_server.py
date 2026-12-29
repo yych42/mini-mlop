@@ -39,6 +39,7 @@ def test_health_is_public(server):
         ("GET", "/api/files/1"),
         ("GET", "/api/keys"),
         ("POST", "/api/runs/create"),
+        ("POST", "/api/runs/1/resume"),
         ("POST", "/ingest/metrics"),
         ("POST", "/files"),
         ("PUT", "/api/files/1"),
@@ -563,3 +564,447 @@ def test_cli_key_commands(tmp_path):
     assert "ci" in cli("list").stdout and key not in cli("list").stdout
     cli("revoke", "1")
     assert "no keys yet" in cli("list").stdout
+
+
+# -- resume & step rewind ----------------------------------------------------
+
+
+def upload_at_step(api, run_id, step, name="shot.png", content=b"\x89PNG fake", log_name="img", ext="png"):
+    status, urls = api.post(
+        "/files",
+        {"files": [{"fileName": name, "fileSize": len(content), "fileType": ext,
+                    "logName": log_name, "step": step, "time": 1000 + step}]},
+        headers={"X-Run-Id": str(run_id)},
+    )
+    assert status == 200, urls
+    path = urls[log_name][0][name]
+    status, _ = api.request("PUT", path, content, headers={"Content-Type": "image/png"})
+    assert status == 200
+    return path, int(path.rsplit("/", 1)[1])
+
+
+@pytest.mark.parametrize("prior", ["COMPLETED", "FAILED", "TERMINATED", "CANCELLED", "STALLED", "RUNNING"])
+def test_resume_from_every_status(api, server, prior):
+    run_id = api.new_run(project="proj", name="orig", config={"lr": 1e-3})
+    if prior == "STALLED":
+        assert server.store.mark_stalled(older_than_ms=-1) == 1
+    elif prior == "CANCELLED":
+        api.post(f"/api/runs/{run_id}/stop")
+    elif prior != "RUNNING":
+        api.post(
+            "/api/runs/status/update",
+            {"runId": run_id, "status": prior, "statusMetadata": json.dumps({"message": "boom"})},
+        )
+
+    status, res = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "ignored-name", "runId": run_id, "resume": "must"},
+    )
+    assert status == 200, res
+    assert res["runId"] == run_id and res["resumed"] is True
+    assert res["runName"] == "orig" and res["projectName"] == "proj"
+
+    info = api.get(f"/api/runs/{run_id}")[1]
+    assert info["status"] == "RUNNING"
+    assert info["stalled"] == 0
+    assert info["finished_at"] is None
+    assert info["status_meta"] is None
+    assert info["name"] == "orig"
+    assert len(info["resumes"]) == 1
+    assert info["resumes"][0]["previous_status"] == prior
+
+    # Finishing after resuming a CANCELLED run records COMPLETED cleanly.
+    api.post("/api/runs/status/update", {"runId": run_id, "status": "COMPLETED"})
+    assert api.get(f"/api/runs/{run_id}")[1]["status"] == "COMPLETED"
+
+
+def test_resume_modes_and_client_id(api):
+    # resume="allow" with a caller-chosen string id creates on first call, resumes on second.
+    status, first = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "exp", "runId": "ckpt-exp-1", "resume": "allow",
+         "config": {"lr": 0.01, "batch": 32}},
+    )
+    assert status == 200 and first["resumed"] is False and first["clientId"] == "ckpt-exp-1"
+    run_id = first["runId"]
+
+    # resume="never" (or omitted) rejects reusing an existing client_id or numeric id with 409.
+    assert api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "dup", "runId": "ckpt-exp-1"},
+    )[0] == 409
+    assert api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "dup", "runId": run_id, "resume": "never"},
+    )[0] == 409
+
+    # resume="allow" reattaches to the same run and merges updated config with diff.
+    status, second = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "new-name-ignored", "runId": "ckpt-exp-1",
+         "resume": "allow", "config": {"lr": 0.005, "warmup": 10}},
+    )
+    assert status == 200 and second["runId"] == run_id and second["resumed"] is True
+    assert second["runName"] == "exp"
+    info = api.get(f"/api/runs/{run_id}")[1]
+    assert info["client_id"] == "ckpt-exp-1"
+    assert info["config"] == {"lr": 0.005, "batch": 32, "warmup": 10}
+    assert info["resumes"][-1]["config_diff"] == {
+        "lr": {"from": 0.01, "to": 0.005},
+        "warmup": {"from": None, "to": 10},
+    }
+
+    # Same string client_id in another project is independent.
+    status, other = api.post(
+        "/api/runs/create",
+        {"projectName": "other", "runName": "exp", "runId": "ckpt-exp-1", "resume": "allow"},
+    )
+    assert status == 200 and other["resumed"] is False and other["runId"] != run_id
+
+    # resume="must" without an existing run is 404; wrong project for numeric id is 400.
+    assert api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "x", "runId": "missing", "resume": "must"},
+    )[0] == 404
+    assert api.post(
+        "/api/runs/create",
+        {"projectName": "other", "runName": "x", "runId": run_id, "resume": "must"},
+    )[0] == 400
+
+    # Numeric string id works without projectName for an unbound key.
+    status, by_str = api.post(
+        "/api/runs/create", {"runId": str(run_id), "resume": "must"}
+    )
+    assert status == 200 and by_str["runId"] == run_id and by_str["projectName"] == "proj"
+
+    # Validation errors return 400.
+    assert api.post("/api/runs/create", {"projectName": "proj", "runName": "x", "resume": "bogus"})[0] == 400
+    assert api.post("/api/runs/create", {"projectName": "proj", "runName": "x", "resume": "must"})[0] == 400
+    assert api.post("/api/runs/create", {"projectName": "proj", "runName": "x", "runId": run_id, "resumeStep": 5})[0] == 400
+    assert api.post("/api/runs/create", {"projectName": "proj", "runName": "x", "runId": run_id, "resume": "must", "resumeStep": -1})[0] == 400
+    assert api.post("/api/runs/create", {"projectName": "proj", "runName": "x", "runId": 99999})[0] == 400
+
+
+def test_atomic_rewind_metrics_data_files_and_sys(api, server):
+    run_id = api.new_run(project="ckpt", name="train")
+    # Log steps 1..80 of train/loss, a late-only series at step 78, and sys/cpu points.
+    api.ingest(
+        "metrics",
+        run_id,
+        [
+            {"time": 1000 + s, "step": s, "data": {"train/loss": 100.0 - s, "sys/cpu": float(s)}}
+            for s in range(1, 81)
+        ]
+        + [{"time": 2000, "step": 78, "data": {"late/only": 9.0}}],
+    )
+    # Structured data at steps 75 and 78, plus a late-only table at step 79.
+    api.ingest(
+        "data",
+        run_id,
+        [
+            {"time": 1075, "step": 75, "logName": "eval/table", "dataType": "TABLE",
+             "data": json.dumps({"table": [[75]]})},
+            {"time": 1078, "step": 78, "logName": "eval/table", "dataType": "TABLE",
+             "data": json.dumps({"table": [[78]]})},
+            {"time": 1079, "step": 79, "logName": "eval/late", "dataType": "TABLE",
+             "data": json.dumps({"table": [[79]]})},
+        ],
+    )
+    # Files at step 75 (keep) and step 78 (delete from DB + disk), plus a late-only file series.
+    keep_url, keep_fid = upload_at_step(api, run_id, 75, name="s75.png", content=b"\x89PNG75", log_name="samples")
+    drop_url, drop_fid = upload_at_step(api, run_id, 78, name="s78.png", content=b"\x89PNG78", log_name="samples")
+    _, late_fid = upload_at_step(api, run_id, 80, name="s80.png", content=b"\x89PNG80", log_name="late/img")
+    keep_path = server.store.file_path(run_id, keep_fid, "png")
+    drop_path = server.store.file_path(run_id, drop_fid, "png")
+    late_path = server.store.file_path(run_id, late_fid, "png")
+    assert os.path.exists(keep_path) and os.path.exists(drop_path) and os.path.exists(late_path)
+
+    api.ingest("logs", run_id, [{"time": 1080, "message": "OOM at step 80", "logType": "ERROR"}])
+    api.post("/api/runs/status/update", {"runId": run_id, "status": "FAILED"})
+
+    # Resume via dedicated endpoint with rewind to step 75.
+    status, res = api.post(f"/api/runs/{run_id}/resume", {"resumeStep": 75})
+    assert status == 200, res
+    assert res["resumed"] is True and res["rewindStep"] == 75 and res["lastStep"] == 75
+    assert res["rewound"] == {"metrics": 6, "data": 2, "files": 2}
+
+    # Metrics <= 75 kept, > 75 deleted; sys/* preserved continuously.
+    m = api.get(f"/api/runs/{run_id}/metrics?name=train/loss&name=late/only&name=sys/cpu&x=step")[1]
+    assert m["train/loss"]["x"] == list(range(1, 76))
+    assert "late/only" not in m
+    sys_m = api.get(f"/api/runs/{run_id}/metrics?name=sys/cpu&x=time")[1]
+    assert sys_m["sys/cpu"]["count"] == 80
+
+    # Data <= 75 kept, > 75 deleted; late-only series pruned.
+    tbl = api.get(f"/api/runs/{run_id}/data?name=eval/table")[1]
+    assert [e["step"] for e in tbl["entries"]] == [75]
+    assert api.get(f"/api/runs/{run_id}/data?name=eval/late")[0] == 404
+
+    # Files <= 75 kept on DB + disk; > 75 removed from DB + disk.
+    files = api.get(f"/api/runs/{run_id}/files?name=samples")[1]["files"]
+    assert [f["step"] for f in files] == [75]
+    assert api.get(keep_url, raw=True)[0] == 200
+    assert api.get(drop_url, raw=True)[0] == 404
+    assert os.path.exists(keep_path)
+    assert not os.path.exists(drop_path)
+    assert not os.path.exists(late_path)
+
+    # Empty post-checkpoint series pruned from run metadata.
+    info = api.get(f"/api/runs/{run_id}")[1]
+    series_names = {s["name"] for s in info["series"]}
+    assert {"train/loss", "sys/cpu", "eval/table", "samples"} <= series_names
+    assert not ({"late/only", "eval/late", "late/img"} & series_names)
+
+    # Logs remain append-only with a resume marker appended.
+    logs = [l["message"] for l in api.get(f"/api/runs/{run_id}/logs")[1]["lines"]]
+    assert logs[0] == "OOM at step 80"
+    assert any("run resumed" in msg and "rewound to step 75" in msg for msg in logs)
+
+    # Re-logging steps 76..80 produces a single clean trajectory.
+    api.ingest(
+        "metrics",
+        run_id,
+        [{"time": 5000 + s, "step": s, "data": {"train/loss": 200.0 + s}} for s in range(76, 81)],
+    )
+    m2 = api.get(f"/api/runs/{run_id}/metrics?name=train/loss")[1]["train/loss"]
+    assert m2["x"] == list(range(1, 81)) and m2["count"] == 80
+    assert m2["y"][74] == 25.0 and m2["y"][75] == 276.0 and m2["y"][79] == 280.0
+
+
+def test_idempotent_step_overwrite_for_non_sys_metrics(api):
+    run_id = api.new_run()
+    # Log steps 1..10 at t=1000..1010, and sys/cpu at step=5 with multiple timestamps.
+    api.ingest(
+        "metrics",
+        run_id,
+        [{"time": 1000 + s, "step": s, "data": {"loss": float(s)}} for s in range(1, 11)]
+        + [{"time": 2000 + i, "step": 5, "data": {"sys/cpu": float(i)}} for i in range(4)],
+    )
+    # Re-log steps 8..12 at newer timestamps (e.g. resumed without explicit rewind_step).
+    api.ingest(
+        "metrics",
+        run_id,
+        [{"time": 9000 + s, "step": s, "data": {"loss": float(s) * 10}} for s in range(8, 13)]
+        + [{"time": 9500, "step": 5, "data": {"sys/cpu": 99.0}}],
+    )
+    m = api.get(f"/api/runs/{run_id}/metrics?name=loss")[1]["loss"]
+    assert m["x"] == list(range(1, 13))
+    assert m["count"] == 12
+    assert m["y"] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 80.0, 90.0, 100.0, 110.0, 120.0]
+    # sys/* stays time-indexed: all 5 timestamps at step 5 survive.
+    sys_m = api.get(f"/api/runs/{run_id}/metrics?name=sys/cpu&x=time")[1]["sys/cpu"]
+    assert sys_m["count"] == 5 and sys_m["y"][-1] == 99.0
+
+
+def test_rewind_and_resume_broadcast_live_events(server, api):
+    import socket
+    import time
+
+    run_id = api.new_run(project="live-r", name="r1")
+    api.ingest("metrics", run_id, metric_lines(10, start=1))
+
+    def listen(query):
+        host, port = urlsplit(server.url).netloc.split(":")
+        sock = socket.create_connection((host, int(port)), timeout=5)
+        sock.sendall(
+            f"GET /api/events?{query} HTTP/1.1\r\nHost: x\r\n"
+            f"Authorization: Bearer {server.key}\r\n\r\n".encode()
+        )
+        f = sock.makefile("rb")
+        status = int(f.readline().split()[1])
+        while f.readline() not in (b"\r\n", b""):
+            pass
+        assert status == 200
+        return sock, f
+
+    def next_events(f, n):
+        out = []
+        while len(out) < n:
+            line = f.readline()
+            assert line, "stream closed early"
+            if line.startswith(b"data: "):
+                out.append(json.loads(line[6:]))
+        return out
+
+    rsock, rf = listen(f"run={run_id}")
+    psock, pf = listen("project=live-r")
+    time.sleep(0.2)
+    try:
+        # Resume with rewind emits a "rewind" event to both run and project watchers.
+        api.post(f"/api/runs/{run_id}/resume", {"resumeStep": 5})
+        assert next_events(rf, 1) == [{"type": "rewind", "run": run_id, "step": 5}]
+        assert next_events(pf, 1) == [{"type": "rewind", "run": run_id, "step": 5}]
+
+        # Resume without rewind emits "run" and "logs".
+        api.post(f"/api/runs/{run_id}/resume", {})
+        assert [e["type"] for e in next_events(rf, 2)] == ["run", "logs"]
+        assert [e["type"] for e in next_events(pf, 2)] == ["run", "logs"]
+    finally:
+        rsock.close()
+        psock.close()
+
+
+def test_schema_v4_migrates_to_v5(tmp_path):
+    import sqlite3
+
+    data = tmp_path / "v4"
+    store = store_module.Store(str(data), readers=1)
+    run_id = store.create_run("proj", "old")
+    store.close()
+
+    # Roll the DB back to schema v4 (without client_id / resumes columns).
+    db = sqlite3.connect(str(data / "mini-mlop.db"))
+    db.executescript(
+        "DROP INDEX IF EXISTS runs_by_client_id;"
+        "ALTER TABLE runs DROP COLUMN client_id;"
+        "ALTER TABLE runs DROP COLUMN resumes;"
+        "UPDATE meta SET value = '4' WHERE key = 'schema';"
+    )
+    db.close()
+
+    store = store_module.Store(str(data), readers=1)
+    try:
+        assert store.get_run(run_id)["resumes"] == []
+        assert store.get_run(run_id)["client_id"] is None
+        res = store.create_or_resume_run("proj", "old", run_id=run_id, resume="must")
+        assert res["resumed"] is True
+        res2 = store.create_or_resume_run("proj", "new", run_id="cid-1", resume="allow")
+        assert res2["client_id"] == "cid-1" and res2["resumed"] is False
+    finally:
+        store.close()
+
+
+def test_rewind_case_sensitive_sys_and_step_zero(api):
+    run_id = api.new_run(project="case", name="r1", config={"flag": 0})
+    api.ingest(
+        "metrics",
+        run_id,
+        [
+            {"time": 1000, "step": 0, "data": {"loss": 1.0, "Sys/loss": 2.0, "sys/cpu": 10.0}},
+            {"time": 1001, "step": 1, "data": {"loss": 0.5, "Sys/loss": 1.5, "sys/cpu": 20.0}},
+            {"time": 1002, "step": 2, "data": {"Sys/late": 9.0, "sys/cpu": 30.0}},
+        ],
+    )
+    status, res = api.post(
+        f"/api/runs/{run_id}/resume",
+        {"resumeStep": 0, "config": {"flag": False}},
+    )
+    assert status == 200, res
+    assert res["lastStep"] == 0
+    assert res["rewound"] == {"metrics": 3, "data": 0, "files": 0}
+
+    m = api.get(f"/api/runs/{run_id}/metrics?name=loss&name=Sys/loss&name=Sys/late")[1]
+    assert m["loss"]["x"] == [0]
+    assert m["Sys/loss"]["x"] == [0]
+    assert "Sys/late" not in m
+    assert api.get(f"/api/runs/{run_id}/metrics?name=sys/cpu&x=time")[1]["sys/cpu"]["count"] == 3
+
+    info = api.get(f"/api/runs/{run_id}")[1]
+    assert info["resumes"][0]["config_diff"] == {"flag": {"from": 0, "to": False}}
+    assert api.get("/api/projects/case/runs")[1]["runs"][0]["resume_count"] == 1
+
+
+def test_leading_zero_client_id_does_not_hijack_numeric_run_id(api):
+    first = api.new_run(project="proj", name="orig")
+    assert first == 1
+
+    # "001" is a distinct string client_id, never matching numeric runs.id=1.
+    status, res = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "padded", "runId": "001", "resume": "allow"},
+    )
+    assert status == 200 and res["resumed"] is False
+    assert res["runId"] != first and res["clientId"] == "001"
+
+    # A second call with "001" resumes the padded run, leaving run 1 untouched.
+    status, res2 = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "padded", "runId": "001", "resume": "must"},
+    )
+    assert status == 200 and res2["resumed"] is True and res2["runId"] == res["runId"]
+    assert api.get(f"/api/runs/{first}")[1]["resumes"] == []
+
+    # resume="never" with "002" (when runs.id=2 exists) creates a new run rather than 409.
+    status, res3 = api.post(
+        "/api/runs/create",
+        {"projectName": "proj", "runName": "padded2", "runId": "002", "resume": "never"},
+    )
+    assert status == 200 and res3["clientId"] == "002"
+
+    # resume="never" without projectName returns 400 (never 409 from default project lookup).
+    api.post(
+        "/api/runs/create",
+        {"projectName": "mini_mlop", "runName": "d", "runId": "dup-default"},
+    )
+    assert api.post(
+        "/api/runs/create",
+        {"runName": "x", "runId": "dup-default", "resume": "never"},
+    )[0] == 400
+
+
+def test_file_upload_after_rewind_returns_404_and_leaves_no_orphan(api, server):
+    run_id = api.new_run(project="files-r", name="r1")
+    # Register a file at step 10, rewind to step 5 BEFORE uploading its bytes.
+    status, urls = api.post(
+        "/files",
+        {"files": [{"fileName": "late.bin", "fileSize": 4, "fileType": "bin",
+                    "logName": "art", "step": 10, "time": 10}]},
+        headers={"X-Run-Id": str(run_id)},
+    )
+    assert status == 200
+    path = urls["art"][0]["late.bin"]
+    fid = int(path.rsplit("/", 1)[1])
+
+    assert api.post(f"/api/runs/{run_id}/resume", {"resumeStep": 5})[0] == 200
+    assert api.request("PUT", path, b"abcd")[0] == 404
+    assert not os.path.exists(server.store.file_path(run_id, fid, "bin"))
+
+    # Simulate a rewind deleting the file row mid-upload (during chunk iteration).
+    status, urls2 = api.post(
+        "/files",
+        {"files": [{"fileName": "race.bin", "fileSize": 4, "fileType": "bin",
+                    "logName": "art", "step": 12, "time": 12}]},
+        headers={"X-Run-Id": str(run_id)},
+    )
+    assert status == 200
+    fid2 = int(urls2["art"][0]["race.bin"].rsplit("/", 1)[1])
+
+    def racing_chunks():
+        yield b"ab"
+        server.store.resume_run(run_id, resume_step=5)
+        yield b"cd"
+
+    with pytest.raises(store_module.NotFound):
+        server.store.save_file(fid2, racing_chunks())
+    assert not os.path.exists(server.store.file_path(run_id, fid2, "bin"))
+    assert not os.path.exists(server.store.file_path(run_id, fid2, "bin") + ".part")
+
+
+def test_step_overwrite_cold_cache_and_in_batch_duplicates(tmp_path):
+    store = store_module.Store(str(tmp_path / "cold"), readers=1)
+    run_id = store.create_run("proj", "r1")
+    # Duplicate step 2 inside a single batch keeps the latest value.
+    store.ingest_metrics(
+        run_id,
+        [
+            {"time": 100, "step": 1, "data": {"loss": 1.0}},
+            {"time": 101, "step": 2, "data": {"loss": 2.0}},
+            {"time": 105, "step": 2, "data": {"loss": 2.5}},
+            {"time": 110, "step": 3, "data": {"loss": 3.0}},
+        ],
+    )
+    store.close()
+
+    # Reopen Store (cold _last_step cache) and overwrite step 2 at a newer timestamp.
+    store = store_module.Store(str(tmp_path / "cold"), readers=1)
+    try:
+        store.ingest_metrics(
+            run_id,
+            [{"time": 900, "step": 2, "data": {"loss": 20.0}}],
+        )
+        m = store.read_metrics(run_id, ["loss"])["loss"]
+        assert m == {"x": [1, 2, 3], "y": [1.0, 20.0, 3.0], "count": 3}
+    finally:
+        store.close()
+
+

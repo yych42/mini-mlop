@@ -110,7 +110,8 @@ Written by the client (paths kept from upstream mlop's v1 protocol, all on one o
 | | |
 |---|---|
 | `POST /api/slug` | Check a key |
-| `POST /api/runs/create` | `{projectName, runName, config, systemMetadata, loggerSettings}` → `{runId, url}` |
+| `POST /api/runs/create` | `{projectName, runName, config, systemMetadata, loggerSettings, runId?, resume?, resumeStep?}` → `{runId, url, resumed, lastStep}` |
+| `POST /api/runs/<id>/resume` | `{resumeStep?, config?, systemMetadata?, loggerSettings?}` → reattach to a run and optionally rewind steps `> resumeStep` |
 | `POST /api/runs/status/update` | `{runId, status, statusMetadata}` |
 | `POST /api/runs/logName/add` | `{runId, logName: [...], logType}` — declare series and their kind |
 | `POST /api/runs/trigger` | `{runId}` → `{status}` — heartbeat; `CANCELLED` means stop |
@@ -128,14 +129,14 @@ Read by the UI (and usable from scripts):
 |---|---|
 | `GET /api/projects` | Projects with run counts |
 | `GET /api/projects/<name>/runs` | Runs with config and metric names |
-| `GET /api/runs/<id>` | Run details, series list, alerts |
+| `GET /api/runs/<id>` | Run details, series list, alerts, resume history |
 | `GET /api/runs/<id>/metrics?name=…&name=…&points=500&x=step\|time` | Downsampled series |
 | `GET /api/runs/<id>/data?name=…&limit=64` | Histogram / table entries. `budget=<bytes>` fills bodies newest first up to that size, `after=<id>` skips bodies the caller already has, `entry=<id>` returns one entry |
 | `GET /api/runs/<id>/files?name=…` | File listing; `GET /api/files/<id>` for content (supports `Range`) |
 | `GET /api/runs/<id>/logs?after=<id>&limit=…` | Console lines |
 | `GET /api/runs/<id>/graph` | Model graph |
-| `GET /api/events?run=<id>` or `?project=<name>` | Server-sent events: what the run(s) log, as it arrives (see below) |
-| `POST /api/runs/<id>/stop`, `DELETE /api/runs/<id>`, `DELETE /api/projects/<name>` | |
+| `GET /api/events?run=<id>` or `?project=<name>` | Server-sent events (`metrics`, `data`, `files`, `logs`, `run`, `rewind`, `resync`) |
+| `POST /api/runs/<id>/stop`, `POST /api/runs/<id>/resume`, `DELETE /api/runs/<id>`, `DELETE /api/projects/<name>` | |
 | `GET/POST /api/keys`, `DELETE /api/keys/<id>`, `GET /api/stats`, `GET /api/me` | |
 | `GET/POST /api/query`, `GET /api/query/schema` | Read-only SQL; see [agents.md](agents.md) |
 | `POST /mcp` | Model Context Protocol (tools: `projects`, `schema`, `query`) |

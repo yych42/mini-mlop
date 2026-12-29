@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from .query import QueryEngine
 from .secretbox import SecretBox
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL,
     name TEXT NOT NULL,
+    client_id TEXT,
     status TEXT NOT NULL DEFAULT 'RUNNING',
     stalled INTEGER NOT NULL DEFAULT 0,
     config TEXT,
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS runs(
     settings TEXT,
     status_meta TEXT,
     graph TEXT,
+    resumes TEXT,
     created_at INTEGER NOT NULL,
     heartbeat_at INTEGER NOT NULL,
     finished_at INTEGER
@@ -151,6 +153,7 @@ CREATE TABLE IF NOT EXISTS chats(
 ACCESS = {"read": 1, "write": 2, "admin": 3}
 ACTIVE = "RUNNING"
 STATUSES = ("RUNNING", "COMPLETED", "FAILED", "TERMINATED", "CANCELLED")
+RESUME_MODES = ("never", "allow", "must")
 FILE_KINDS = {
     "png": "IMAGE", "jpg": "IMAGE", "jpeg": "IMAGE", "gif": "IMAGE",
     "webp": "IMAGE", "svg": "IMAGE", "bmp": "IMAGE",
@@ -170,6 +173,10 @@ class NotFound(Exception):
 
 
 class Invalid(Exception):
+    pass
+
+
+class Conflict(Exception):
     pass
 
 
@@ -260,6 +267,7 @@ class Store:
 
         self.box = SecretBox(self.dir, secret)
         self._series = {}  # (run_id, name) -> series id
+        self._last_step = {}  # (run_id, series_id) -> max step seen for non-sys metrics
         self._run_projects = {}  # run id -> project name (never changes)
         self._runs = set()  # run ids known to exist
         self._beats = {}  # run id -> last heartbeat written (ms)
@@ -281,6 +289,15 @@ class Store:
         columns = [r[1] for r in self._w.execute("PRAGMA table_info(chats)")]
         if "project" not in columns:  # databases created at schema 2
             self._w.execute("ALTER TABLE chats ADD COLUMN project TEXT")
+        columns = [r[1] for r in self._w.execute("PRAGMA table_info(runs)")]
+        if "client_id" not in columns:  # databases created at schema 4 or earlier
+            self._w.execute("ALTER TABLE runs ADD COLUMN client_id TEXT")
+        if "resumes" not in columns:
+            self._w.execute("ALTER TABLE runs ADD COLUMN resumes TEXT")
+        self._w.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS runs_by_client_id "
+            "ON runs(project_id, client_id) WHERE client_id IS NOT NULL"
+        )
         if version < SCHEMA_VERSION:
             self._w.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema', ?)",
@@ -296,6 +313,7 @@ class Store:
             except BaseException:
                 self._w.execute("ROLLBACK")
                 self._series.clear()  # may hold ids from the undone transaction
+                self._last_step.clear()
                 raise
             else:
                 self._w.execute("COMMIT")
@@ -505,8 +523,12 @@ class Store:
 
     # -- runs: write side -------------------------------------------------
 
-    def create_run(self, project, name, config=None, system=None, settings=None):
+    def create_run(
+        self, project, name, config=None, system=None, settings=None, client_id=None
+    ):
         project, name = _name(project, "projectName"), _name(name, "runName")
+        if client_id is not None:
+            client_id = _name(client_id, "runId")
         t = now_ms()
         with self._write() as w:
             w.execute(
@@ -516,21 +538,406 @@ class Store:
             pid = w.execute(
                 "SELECT id FROM projects WHERE name=?", (project,)
             ).fetchone()[0]
-            cur = w.execute(
-                "INSERT INTO runs(project_id, name, config, system, settings, "
-                "created_at, heartbeat_at) VALUES(?,?,?,?,?,?,?)",
-                (
-                    pid,
-                    name,
-                    _json_field(config),
-                    _json_field(system),
-                    _json_field(settings),
-                    t,
-                    t,
-                ),
-            )
+            try:
+                cur = w.execute(
+                    "INSERT INTO runs(project_id, name, client_id, config, system, "
+                    "settings, created_at, heartbeat_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        pid,
+                        name,
+                        client_id,
+                        _json_field(config),
+                        _json_field(system),
+                        _json_field(settings),
+                        t,
+                        t,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                raise Conflict(
+                    f"run {client_id!r} already exists; pass resume='allow' or "
+                    "resume='must' to resume it"
+                ) from None
         self._runs.add(cur.lastrowid)
+        self._beats[cur.lastrowid] = t
         return cur.lastrowid
+
+    def _step_arg(self, value, what="resumeStep"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise Invalid(f"{what} must be a non-negative integer")
+        if value < 0 or value >= 2**62:
+            raise Invalid(f"{what} must be a non-negative integer")
+        return value
+
+    def create_or_resume_run(
+        self,
+        project,
+        name,
+        run_id=None,
+        resume=None,
+        resume_step=None,
+        config=None,
+        system=None,
+        settings=None,
+        scope=None,
+    ):
+        """Create a new run or reattach to an existing one atomically.
+
+        `resume` is "never" (default), "allow" (resume if found, else create),
+        or "must" (resume an existing run or raise NotFound). When `resume_step`
+        is given on a resumed run, all step-indexed metrics (excluding `sys/*`),
+        structured data, and files past that step are atomically removed.
+        """
+        mode = "never" if resume is None else resume
+        if not isinstance(mode, str) or mode not in RESUME_MODES:
+            raise Invalid(f"resume must be one of {', '.join(RESUME_MODES)}")
+        if resume_step is not None:
+            if mode not in ("allow", "must"):
+                raise Invalid("resumeStep requires resume='allow' or 'must'")
+            resume_step = self._step_arg(resume_step, "resumeStep")
+
+        if project is not None:
+            project = _name(project, "projectName")
+            if scope is not None and project != scope:
+                raise Invalid(f"project must be {scope!r}")
+
+        if run_id is None:
+            if mode == "must":
+                raise Invalid("resume='must' requires runId")
+            if resume_step is not None:
+                raise Invalid("resumeStep requires runId")
+            is_numeric_only = False
+            numeric_id = None
+            client_id = None
+        elif isinstance(run_id, bool):
+            raise Invalid("runId must be a positive integer or non-empty string")
+        elif isinstance(run_id, int):
+            if run_id <= 0 or run_id >= 2**62:
+                raise Invalid("runId must be a positive integer")
+            is_numeric_only = True
+            numeric_id = run_id
+            client_id = None
+        elif isinstance(run_id, str):
+            client_id = _name(run_id, "runId")
+            is_numeric_only = False
+            if (
+                client_id.isascii()
+                and client_id.isdigit()
+                and not client_id.startswith("0")
+            ):
+                val = int(client_id)
+                numeric_id = val if 0 < val < 2**62 else None
+            else:
+                numeric_id = None
+        else:
+            raise Invalid("runId must be a positive integer or non-empty string")
+
+        orphan_files = []
+        with self._write() as w:
+            row = None
+            lookup_project = project if project is not None else scope
+            if client_id is not None:
+                target_proj = lookup_project or (
+                    "mini_mlop" if mode in ("allow", "must") else None
+                )
+                if target_proj is not None:
+                    row = w.execute(
+                        "SELECT r.id, p.name, r.name, r.status, r.stalled, r.config, "
+                        "r.resumes, r.client_id "
+                        "FROM runs r JOIN projects p ON p.id=r.project_id "
+                        "WHERE p.name=? AND r.client_id=?",
+                        (target_proj, client_id),
+                    ).fetchone()
+            if row is None and numeric_id is not None:
+                cand = w.execute(
+                    "SELECT r.id, p.name, r.name, r.status, r.stalled, r.config, "
+                    "r.resumes, r.client_id "
+                    "FROM runs r JOIN projects p ON p.id=r.project_id "
+                    "WHERE r.id=?",
+                    (numeric_id,),
+                ).fetchone()
+                if cand is not None:
+                    cand_proj = cand[1]
+                    if scope is not None and cand_proj != scope:
+                        cand = None  # project-scoped keys never discover other projects
+                    elif project is not None and cand_proj != project:
+                        if is_numeric_only or mode == "must":
+                            raise Invalid(
+                                f"run {numeric_id} belongs to project "
+                                f"{cand_proj!r}, not {project!r}"
+                            )
+                        cand = None
+                row = cand
+
+            if row is not None:
+                if mode == "never":
+                    raise Conflict(
+                        f"run {run_id!r} already exists; pass resume='allow' or "
+                        "resume='must' to resume it"
+                    )
+                res, orphan_files = self._resume_in_tx(
+                    w,
+                    row,
+                    resume_step=resume_step,
+                    config=config,
+                    system=system,
+                    settings=settings,
+                )
+            else:
+                if mode == "must":
+                    raise NotFound(f"run {run_id!r} not found")
+                if mode == "never" and is_numeric_only:
+                    raise Invalid(
+                        "cannot assign a numeric runId when creating a new run; "
+                        "omit runId or pass a string id"
+                    )
+                create_project = (
+                    project
+                    if project is not None
+                    else (scope or ("mini_mlop" if mode == "allow" else None))
+                )
+                create_project = _name(create_project, "projectName")
+                create_name = _name(name, "runName")
+                store_client_id = None if is_numeric_only else client_id
+                t = now_ms()
+                cfg_json = _json_field(config)
+                w.execute(
+                    "INSERT OR IGNORE INTO projects(name, created_at) VALUES(?,?)",
+                    (create_project, t),
+                )
+                pid = w.execute(
+                    "SELECT id FROM projects WHERE name=?", (create_project,)
+                ).fetchone()[0]
+                cur = w.execute(
+                    "INSERT INTO runs(project_id, name, client_id, config, system, "
+                    "settings, created_at, heartbeat_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        pid,
+                        create_name,
+                        store_client_id,
+                        cfg_json,
+                        _json_field(system),
+                        _json_field(settings),
+                        t,
+                        t,
+                    ),
+                )
+                new_id = cur.lastrowid
+                self._runs.add(new_id)
+                self._beats[new_id] = t
+                res = {
+                    "run_id": new_id,
+                    "project": create_project,
+                    "name": create_name,
+                    "client_id": store_client_id,
+                    "resumed": False,
+                    "last_step": None,
+                    "rewind_step": None,
+                    "rewound": None,
+                    "config": _loads(cfg_json),
+                }
+
+        if orphan_files:
+            self._remove_files(res["run_id"], orphan_files)
+        return res
+
+    def resume_run(
+        self, run_id, resume_step=None, config=None, system=None, settings=None
+    ):
+        """Reattach to an existing run by numeric id, optionally rewinding past
+        `resume_step`."""
+        run_id = _int(run_id, "runId")
+        if resume_step is not None:
+            resume_step = self._step_arg(resume_step, "resumeStep")
+        orphan_files = []
+        with self._write() as w:
+            row = w.execute(
+                "SELECT r.id, p.name, r.name, r.status, r.stalled, r.config, "
+                "r.resumes, r.client_id "
+                "FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"run {run_id} not found")
+            res, orphan_files = self._resume_in_tx(
+                w,
+                row,
+                resume_step=resume_step,
+                config=config,
+                system=system,
+                settings=settings,
+            )
+        if orphan_files:
+            self._remove_files(res["run_id"], orphan_files)
+        return res
+
+    def _resume_in_tx(
+        self, w, row, resume_step=None, config=None, system=None, settings=None
+    ):
+        """Transition a run back to RUNNING and optionally rewind steps > N.
+        Must be called inside `_write()`."""
+        run_id, project, name, status, stalled, old_cfg_raw, old_resumes_raw, client_id = row
+        t = now_ms()
+        prev_status = "STALLED" if stalled else status
+
+        old_cfg = _loads(old_cfg_raw)
+        new_cfg = _loads(_json_field(config)) if config is not None else None
+        config_diff = None
+        config_diff_keys = None
+        if new_cfg is not None:
+            if isinstance(old_cfg, dict) and isinstance(new_cfg, dict):
+                merged_cfg = {**old_cfg, **new_cfg}
+                diff = {
+                    k: {"from": old_cfg.get(k), "to": v}
+                    for k, v in new_cfg.items()
+                    if k not in old_cfg
+                    or json.dumps(old_cfg[k], sort_keys=True)
+                    != json.dumps(v, sort_keys=True)
+                }
+                if diff:
+                    config_diff = diff
+                    config_diff_keys = sorted(str(k) for k in diff)
+                final_cfg = merged_cfg
+            else:
+                if json.dumps(old_cfg, sort_keys=True) != json.dumps(
+                    new_cfg, sort_keys=True
+                ):
+                    if isinstance(new_cfg, dict) and old_cfg is None:
+                        config_diff = {
+                            k: {"from": None, "to": v} for k, v in new_cfg.items()
+                        }
+                        config_diff_keys = sorted(str(k) for k in config_diff)
+                    else:
+                        config_diff = {"from": old_cfg, "to": new_cfg}
+                final_cfg = new_cfg
+            final_cfg_raw = json.dumps(final_cfg)
+        else:
+            final_cfg = old_cfg
+            final_cfg_raw = old_cfg_raw
+
+        sys_raw = _json_field(system) if system is not None else None
+        sets_raw = _json_field(settings) if settings is not None else None
+
+        rewound = None
+        orphan_files = []
+        if resume_step is not None:
+            m_del = w.execute(
+                "DELETE FROM metrics WHERE series_id IN ("
+                "SELECT id FROM series WHERE run_id=? AND name NOT GLOB 'sys/*'"
+                ") AND step > ?",
+                (run_id, resume_step),
+            ).rowcount
+            d_del = w.execute(
+                "DELETE FROM data WHERE series_id IN ("
+                "SELECT id FROM series WHERE run_id=?"
+                ") AND step > ?",
+                (run_id, resume_step),
+            ).rowcount
+            orphan_files = w.execute(
+                "SELECT id, ext FROM files WHERE run_id=? AND step > ?",
+                (run_id, resume_step),
+            ).fetchall()
+            f_del = w.execute(
+                "DELETE FROM files WHERE run_id=? AND step > ?",
+                (run_id, resume_step),
+            ).rowcount
+            # Remove non-sys series that only existed past the rewind point.
+            w.execute(
+                "DELETE FROM series WHERE run_id=? AND name NOT GLOB 'sys/*' "
+                "AND NOT EXISTS (SELECT 1 FROM metrics m WHERE m.series_id=series.id) "
+                "AND NOT EXISTS (SELECT 1 FROM data d WHERE d.series_id=series.id) "
+                "AND NOT EXISTS (SELECT 1 FROM files f WHERE f.series_id=series.id)",
+                (run_id,),
+            )
+            for k in [k for k in self._series if k[0] == run_id]:
+                del self._series[k]
+            for k in [k for k in self._last_step if k[0] == run_id]:
+                del self._last_step[k]
+            rewound = {"metrics": m_del, "data": d_del, "files": f_del}
+
+        resumes = _loads(old_resumes_raw)
+        if not isinstance(resumes, list):
+            resumes = []
+        event = {"time": t, "previous_status": prev_status}
+        if resume_step is not None:
+            event["rewind_step"] = resume_step
+            event["rewound"] = rewound
+        if config_diff:
+            event["config_diff"] = config_diff
+        sys_parsed = _loads(sys_raw) if sys_raw else None
+        host = (
+            ((sys_parsed or {}).get("platform") or {}).get("node")
+            if isinstance(sys_parsed, dict)
+            else None
+        )
+        if host:
+            event["host"] = host
+        resumes.append(event)
+
+        w.execute(
+            "UPDATE runs SET status='RUNNING', stalled=0, finished_at=NULL, "
+            "status_meta=NULL, heartbeat_at=?, config=?, "
+            "system=coalesce(?, system), settings=coalesce(?, settings), "
+            "resumes=? WHERE id=?",
+            (t, final_cfg_raw, sys_raw, sets_raw, json.dumps(resumes), run_id),
+        )
+
+        # Leave console logs append-only and insert a clear resume marker.
+        parts = [f"was {prev_status}"]
+        if resume_step is not None:
+            parts.append(f"rewound to step {resume_step}")
+        if config_diff_keys:
+            changed = ", ".join(config_diff_keys[:8])
+            if len(config_diff_keys) > 8:
+                changed += f", +{len(config_diff_keys) - 8} more"
+            parts.append(f"config updated: {changed}")
+        elif config_diff:
+            parts.append("config updated")
+        marker = f"--- run resumed ({'; '.join(parts)}) ---"
+        w.execute(
+            "INSERT INTO logs(run_id, time, level, message) VALUES(?,?,?,?)",
+            (run_id, t, "INFO", marker),
+        )
+
+        last_step = w.execute(
+            "SELECT max(step) FROM ("
+            "  SELECT max((SELECT max(m.step) FROM metrics m WHERE m.series_id=s.id)) AS step "
+            "    FROM series s WHERE s.run_id=? AND s.name NOT GLOB 'sys/*' "
+            "  UNION ALL "
+            "  SELECT max((SELECT max(d.step) FROM data d WHERE d.series_id=s.id)) AS step "
+            "    FROM series s WHERE s.run_id=? "
+            "  UNION ALL "
+            "  SELECT max(f.step) AS step FROM files f "
+            "    WHERE f.run_id=? AND f.uploaded=1"
+            ")",
+            (run_id, run_id, run_id),
+        ).fetchone()[0]
+
+        self._runs.add(run_id)
+        self._beats[run_id] = t
+        return (
+            {
+                "run_id": run_id,
+                "project": project,
+                "name": name,
+                "client_id": client_id,
+                "resumed": True,
+                "last_step": last_step,
+                "rewind_step": resume_step,
+                "rewound": rewound,
+                "config": final_cfg,
+            },
+            orphan_files,
+        )
+
+    def _remove_files(self, run_id, file_entries):
+        for fid, ext in file_entries:
+            path = self.file_path(run_id, fid, ext)
+            for p in (path, path + ".part"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def require_run(self, run_id):
         run_id = _int(run_id, "runId")
@@ -673,14 +1080,57 @@ class Store:
 
         def flush():
             with self._write() as w:
-                w.executemany(
-                    "INSERT OR REPLACE INTO metrics(series_id, step, time, value) "
-                    "VALUES(?,?,?,?)",
-                    [
-                        (self._series_id(w, run_id, n, "METRIC"), s, t, v)
-                        for n, s, t, v in rows
-                    ],
-                )
+                sids = {}
+                sys_rows = []
+                step_rows = {}  # sid -> {step: (time, value)}
+                for n, s, t, v in rows:
+                    sid = sids.get(n)
+                    if sid is None:
+                        sid = sids[n] = self._series_id(w, run_id, n, "METRIC")
+                    if n.startswith("sys/"):
+                        sys_rows.append((sid, s, t, v))
+                    else:
+                        d = step_rows.get(sid)
+                        if d is None:
+                            d = step_rows[sid] = {}
+                        d[s] = (t, v)
+
+                to_delete = []
+                to_insert = list(sys_rows)
+                next_max = {}
+                for sid, by_step in step_rows.items():
+                    key = (run_id, sid)
+                    prev_max = self._last_step.get(key)
+                    if prev_max is None:
+                        prev_max = w.execute(
+                            "SELECT max(step) FROM metrics WHERE series_id=?",
+                            (sid,),
+                        ).fetchone()[0]
+                    min_step = min(by_step)
+                    max_step = max(by_step)
+                    if prev_max is not None and min_step <= prev_max:
+                        to_delete.extend((sid, s) for s in by_step if s <= prev_max)
+                    next_max[key] = (
+                        max_step if prev_max is None else max(prev_max, max_step)
+                    )
+                    to_insert.extend(
+                        (sid, s, t, v) for s, (t, v) in by_step.items()
+                    )
+
+                if to_delete:
+                    w.executemany(
+                        "DELETE FROM metrics WHERE series_id=? AND step=?",
+                        to_delete,
+                    )
+                if to_insert:
+                    w.executemany(
+                        "INSERT OR REPLACE INTO metrics(series_id, step, time, value) "
+                        "VALUES(?,?,?,?)",
+                        to_insert,
+                    )
+                if len(self._last_step) > 200_000:
+                    self._last_step.clear()
+                self._last_step.update(next_max)
             rows.clear()
 
         for line in lines:
@@ -837,6 +1287,14 @@ class Store:
                     out.write(chunk)
                     size += len(chunk)
             os.replace(tmp, f["path"])
+        except FileNotFoundError:
+            with self._read() as r:
+                exists = r.execute(
+                    "SELECT 1 FROM files WHERE id=?", (file_id,)
+                ).fetchone()
+            if not exists:
+                raise NotFound("file not found") from None
+            raise
         except BaseException:
             try:
                 os.remove(tmp)
@@ -844,7 +1302,15 @@ class Store:
                 pass
             raise
         with self._write() as w:
-            w.execute("UPDATE files SET uploaded=1, size=? WHERE id=?", (size, file_id))
+            updated = w.execute(
+                "UPDATE files SET uploaded=1, size=? WHERE id=?", (size, file_id)
+            ).rowcount
+        if not updated:
+            try:
+                os.remove(f["path"])
+            except OSError:
+                pass
+            raise NotFound("file not found")
         return size
 
     # -- reads ------------------------------------------------------------
@@ -868,9 +1334,9 @@ class Store:
             if p is None:
                 raise NotFound(f"project {project!r} not found")
             rows = r.execute(
-                "SELECT id, name, status, stalled, config, created_at, heartbeat_at, "
-                "finished_at FROM runs WHERE project_id=? ORDER BY id DESC "
-                "LIMIT ? OFFSET ?",
+                "SELECT id, name, status, stalled, config, resumes, created_at, "
+                "heartbeat_at, finished_at FROM runs WHERE project_id=? "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
                 (p["id"], limit, offset),
             ).fetchall()
             total = r.execute(
@@ -890,6 +1356,8 @@ class Store:
         for row in rows:
             d = dict(row)
             d["config"] = _loads(d["config"])
+            resumes = _loads(d.pop("resumes"))
+            d["resume_count"] = len(resumes) if isinstance(resumes, list) else 0
             d["metrics"] = sorted(names.get(d["id"], []))
             runs.append(d)
         return {"project": project, "total": total, "runs": runs}
@@ -924,6 +1392,7 @@ class Store:
         d = dict(row)
         for k in ("config", "system", "settings", "status_meta"):
             d[k] = _loads(d[k])
+        d["resumes"] = _loads(d.get("resumes")) or []
         d["has_graph"] = d.pop("graph") is not None
         d.pop("project_id")
         d.update(series=series, alerts=alerts, log_lines=logs)
@@ -1105,6 +1574,9 @@ class Store:
                 w.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
             w.execute("DELETE FROM runs WHERE id=?", (run_id,))
         self._series.clear()
+        deleted = set(run_ids)
+        for k in [k for k in self._last_step if k[0] in deleted]:
+            del self._last_step[k]
         self._runs.difference_update(run_ids)
         for run_id in run_ids:
             self._beats.pop(run_id, None)

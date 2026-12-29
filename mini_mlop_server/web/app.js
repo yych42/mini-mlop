@@ -167,6 +167,17 @@ async function settled(path, run) {
   return stamp ? keep(kept, key, data, KEEP) : data;
 }
 
+// Drop everything cached in memory for one run (after a rewind or resync).
+function dropRunCache(runId) {
+  const prefix = `${runId}|`;
+  for (const k of seriesHeld.keys()) if (k.startsWith(prefix)) seriesHeld.delete(k);
+  const apiPrefix = `/api/runs/${runId}`;
+  const matches = (k) =>
+    k === apiPrefix || k.startsWith(`${apiPrefix}/`) || k.startsWith(`${apiPrefix}?`) || k.startsWith(`${apiPrefix}#`);
+  for (const k of kept.keys()) if (matches(k)) kept.delete(k);
+  for (const k of Object.keys(boot)) if (matches(k)) delete boot[k];
+}
+
 // One run's chart series at one axis and resolution. held() is what is here
 // now (and whether it is still current); read() asks the server, batched.
 function seriesReader(runId, axis, points) {
@@ -271,7 +282,7 @@ function poll(fn, { ms = POLL_MS, now = false } = {}) {
 // `tick` runs every POLL_MS without asking anything (clocks on the page).
 const RESYNC_MS = 30000;
 
-function watch(query, { event, sync, tick }) {
+function watch(query, { event, sync, tick, onResync }) {
   let source = null, synced = 0;
   const resync = () => { synced = Date.now(); sync().catch(handleError); };
   const open = () => {
@@ -280,7 +291,10 @@ function watch(query, { event, sync, tick }) {
     source.onopen = resync;
     source.onmessage = (m) => {
       const ev = JSON.parse(m.data);
-      if (ev.type === "resync") resync(); else event(ev);
+      if (ev.type === "resync") {
+        if (onResync) { synced = Date.now(); onResync(ev); }
+        else resync();
+      } else event(ev);
     };
   };
   const close = () => { if (source) source.close(); source = null; };
@@ -837,24 +851,47 @@ async function viewProject(project) {
 
   // The list of runs, again: a run was added or removed, or one changed status
   // or gained a metric.
-  const reload = async (cards) => {
+  let wantCards = false, wantForce = false;
+  const refresh = coalesced(async () => {
+    const cards = wantCards, force = wantForce;
+    wantCards = false; wantForce = false;
     // Judged before the fetch too, so a run that just finished gets its last points.
     const was = chosen.some((r) => r.status === "RUNNING");
+    const prev = new Map(runs.map((r) => [r.id, [stampOf(r), r.resume_count || 0]]));
     ({ runs, total } = await fresh(`${base}/runs`));
+    let mustReload = force;
+    for (const r of runs) {
+      const before = prev.get(r.id);
+      if (!before) continue;
+      const [prevStamp, prevResumes] = before;
+      if ((r.resume_count || 0) !== prevResumes || (prevStamp != null && stampOf(r) !== prevStamp)) {
+        dropRunCache(r.id);
+        if (slots.has(r.id)) mustReload = true;
+      }
+    }
     paintCounts();
     paintRows();
-    await paintCharts(cards && (was || chosen.some((r) => r.status === "RUNNING")));
+    await paintCharts(mustReload || (cards && (was || chosen.some((r) => r.status === "RUNNING"))));
+  });
+  const trigger = ({ cards = false, force = false } = {}) => {
+    if (cards) wantCards = true;
+    if (force) wantForce = true;
+    return refresh();
   };
-  const changed = coalesced(() => reload(false));
   watch(q([["project", project]]), {
-    sync: () => reload(true),
+    sync: () => trigger({ cards: true }),
+    onResync: () => { runs.forEach((r) => dropRunCache(r.id)); trigger({ cards: true, force: true }); },
     tick: paintRows,
     event(ev) {
-      if (ev.type === "run") return changed();
+      if (ev.type === "run") return trigger();
+      if (ev.type === "rewind") {
+        dropRunCache(ev.run);
+        return trigger({ cards: true, force: true });
+      }
       if (ev.type !== "metrics") return;
       const r = chosen.find((r) => r.id === ev.run);
       if (!r) return;
-      if (r.status !== "RUNNING") changed();  // a run thought over is logging again
+      if (r.status !== "RUNNING") trigger();  // a run thought over is logging again
       for (const [name, rows] of Object.entries(ev.points)) {
         const got = reader(r.id).append(name, rows), part = byName.get(name);
         if (!got || !part) continue;
@@ -862,7 +899,7 @@ async function viewProject(project) {
       }
     },
   });
-  if (had) changed();
+  if (had) trigger();
 }
 
 const MEDIA = ["IMAGE", "AUDIO", "VIDEO", "TEXT", "ARTIFACT", "FILE"];
@@ -928,28 +965,56 @@ async function viewRun(id, requested) {
     const more = coalesced(await runLogs(run, body));
     content = { update: (r, live) => (live ? more() : null), event: (ev) => ev.type === "logs" && more() };
   } else if (tab === "model") await runModel(run, body);
-  else runOverview(run, body);
+  else content = runOverview(run, body);
 
   // The run itself, again: its status, and any series, tab or alert it gained.
-  const reload = async (cards) => {
+  let wantCards = false, wantForce = false;
+  const refresh = coalesced(async () => {
+    const cards = wantCards, force = wantForce;
+    wantCards = false; wantForce = false;
     const was = run.status === "RUNNING";  // so a run that just ended still gets its last points
+    const prevStamp = stampOf(run);
+    const prevResumes = (run.resumes || []).length;
     run = await fresh(`/api/runs/${id}`);
+    let mustReload = force;
+    if ((run.resumes || []).length !== prevResumes) {
+      dropRunCache(id);
+      if (content.reset) content.reset();
+      mustReload = true;
+    } else if (stampOf(run) !== prevStamp) {
+      if (prevStamp != null) {
+        dropRunCache(id);
+        if (content.reset) content.reset();
+      }
+      mustReload = true;
+    }
     paintHead();
     paintTabs();
-    await content.update(run, cards && (was || run.status === "RUNNING"));
+    await content.update(run, mustReload || (cards && (was || run.status === "RUNNING")));
+  });
+  const trigger = ({ cards = false, force = false } = {}) => {
+    if (cards) wantCards = true;
+    if (force) wantForce = true;
+    return refresh();
   };
-  const changed = coalesced(() => reload(false));
+  const resetAndReload = () => {
+    dropRunCache(id);
+    if (content.reset) content.reset();
+    return trigger({ cards: true, force: true });
+  };
   watch(q([["run", id]]), {
-    sync: () => reload(true),
+    sync: () => trigger({ cards: true }),
+    onResync: resetAndReload,
     tick: paintHead,
     event(ev) {
-      if (ev.type === "run") return changed();
+      if (ev.type === "run") return trigger();
+      if (ev.type === "rewind") return resetAndReload();
       // Points for a run this page believes over: it is back; say so.
-      if (run.status !== "RUNNING") changed();
+      if (run.status !== "RUNNING") trigger();
       if (content.event) content.event(ev);
     },
   });
-  if (had) changed();
+  if (had) trigger();
 }
 
 // The Charts tab, and whatever the System tab does not lay out itself: a card
@@ -1013,7 +1078,7 @@ function runCharts(run, body, want, axis, { reader = seriesReader(run.id, axis, 
     } else {
       const card = dataCard(() => now, series);
       const refresh = lazily(card.el, card.load);
-      part = { el: card.el, refresh, destroy() { refresh.stop(); card.destroy(); } };
+      part = { el: card.el, refresh, reset: card.reset, destroy() { refresh.stop(); card.destroy(); } };
     }
     cards.add(part);
     const names = part.names || [series.name];
@@ -1063,6 +1128,9 @@ function runCharts(run, body, want, axis, { reader = seriesReader(run.id, axis, 
   paint(run);
   return {
     event,
+    reset() {
+      for (const c of cards) if (c.reset) c.reset();
+    },
     update(run, live) {
       paint(run);
       return live ? Promise.all([...cards].map((c) => c.refresh())) : null;
@@ -1390,6 +1458,9 @@ function runSystem(run, body) {
       if (ev.type !== "metrics") return;
       for (const part of parts) if (part.names.some((n) => n in ev.points)) part.redraw();
     },
+    reset() {
+      others.reset();
+    },
     update(run, live) {
       paint(run);
       const rest = others.update(run, live);
@@ -1413,7 +1484,7 @@ function stepped(render) {
   const show = () => {
     const item = items[+range.value];
     el.hidden = items.length < 2;
-    if (!item) return;
+    if (!item) { shown = undefined; setText(label, ""); return; }
     setText(label, `step ${fmtStep(item.step)}`);
     if (id(item) === shown) return;
     shown = id(item);
@@ -1422,6 +1493,10 @@ function stepped(render) {
   range.addEventListener("input", () => { follow = +range.value === items.length - 1; show(); });
   return {
     el,
+    reset() {
+      shown = undefined;
+      follow = true;
+    },
     set(next) {
       const held = items[+range.value];
       items = next;
@@ -1431,9 +1506,9 @@ function stepped(render) {
         // Long series are thinned on read, so the held step can drop out of
         // the window; stay on the closest one that is still there.
         let at = items.findIndex((it) => id(it) === id(held));
-        if (at < 0) at = items.reduce((best, it, i) =>
+        if (at < 0 && items.length) at = items.reduce((best, it, i) =>
           Math.abs(it.step - held.step) < Math.abs(items[best].step - held.step) ? i : best, 0);
-        range.value = String(at);
+        range.value = String(Math.max(0, at));
       }
       show();
     },
@@ -1459,7 +1534,7 @@ function dataCard(current, series) {
   // a load asks only for the ones it lacks, newest first within a budget;
   // a step picked on the slider that is not here yet is fetched on its own.
   const bodies = new Map();
-  let newest = 0, wanted = null, settle = 0;
+  let newest = 0, wanted = null, settle = 0, req = 0;
   const steps = stepped((entry) => {
     wanted = entry.id;
     clearTimeout(settle);
@@ -1470,21 +1545,34 @@ function dataCard(current, series) {
     // Dragging the slider passes over every step on the way. Only one it
     // rests on is worth a request; the ones in between are skipped.
     frame.setAttribute("aria-busy", "true");
+    const mine = req;
     settle = setTimeout(() => {
       track(settled(`/api/runs/${run.id}/data?${q([["name", series.name], ["entry", entry.id]])}`, current()))
         .then((r) => {
+          if (mine !== req) return;
           bodies.set(entry.id, r.entry.data);
           if (wanted === entry.id) redraw(r.entry.data || {});
         })
         .catch(handleError)
-        .finally(() => { if (wanted === entry.id) frame.removeAttribute("aria-busy"); });
+        .finally(() => { if (mine === req && wanted === entry.id) frame.removeAttribute("aria-busy"); });
     }, SETTLE_MS);
   });
   const el = gridCard(series.name, "card chart",
     h("span", { class: "latest" }, series.kind === "HISTOGRAM" ? "histogram" : "table"), frame, steps.el, note);
+  const reset = () => {
+    req++;
+    clearTimeout(settle);
+    bodies.clear();
+    newest = 0;
+    wanted = null;
+    frame.removeAttribute("aria-busy");
+    steps.reset();
+  };
   const load = async () => {
+    const mine = ++req;
     const r = await settled(`/api/runs/${run.id}/data?${q([["name", series.name], ["limit", 64],
       ["budget", 262144], ["after", newest]])}`, current());
+    if (mine !== req) return;
     const ids = new Set(r.entries.map((e) => e.id));
     for (const id of bodies.keys()) if (!ids.has(id)) bodies.delete(id);
     for (const e of r.entries) {
@@ -1492,9 +1580,10 @@ function dataCard(current, series) {
       newest = Math.max(newest, e.id);
     }
     steps.set(r.entries);
+    if (!r.entries.length) redraw({});
     setText(note, r.total > r.entries.length ? `showing ${r.entries.length} of ${r.total} logged steps` : "");
   };
-  return { el, load, destroy: () => { clearTimeout(settle); if (ro) ro.disconnect(); } };
+  return { el, load, reset, destroy: () => { req++; clearTimeout(settle); if (ro) ro.disconnect(); } };
 }
 
 // A logged mlop.Table. Numbers are right-aligned in tabular figures, text is
@@ -1554,7 +1643,7 @@ function runMedia(run, body) {
   const makeCard = (series) => {
     const frame = h("div", { class: "frame" });
     const caption = h("div", { class: "note" });
-    let shown = null;
+    let shown = null, req = 0;
     const steps = stepped(async (f) => {
       shown = f.id;
       const url = `/api/files/${f.id}`;
@@ -1571,11 +1660,17 @@ function runMedia(run, body) {
     });
     const el = gridCard(series.name, "card media", null, frame, steps.el, caption);
     const refresh = lazily(el, async () => {
+      const mine = ++req;
       const r = await settled(`/api/runs/${run.id}/files?${q([["name", series.name]])}`, now);
+      if (mine !== req) return;
       steps.set(r.files);
-      if (!r.files.length) setText(caption, "upload in progress…");
+      if (!r.files.length) {
+        shown = null;
+        put(frame);
+        setText(caption, "upload in progress…");
+      }
     });
-    const part = { el, refresh, destroy() { refresh.stop(); cards.delete(part); } };
+    const part = { el, refresh, reset() { req++; shown = null; steps.reset(); }, destroy() { req++; refresh.stop(); cards.delete(part); } };
     cards.add(part);
     return part;
   };
@@ -1588,6 +1683,9 @@ function runMedia(run, body) {
   return {
     event(ev) {
       if (ev.type === "files") cards.forEach((c) => c.refresh().catch(handleError));
+    },
+    reset() {
+      cards.forEach((c) => c.reset());
     },
     update(run, live) {
       paint(run);
@@ -1636,38 +1734,68 @@ function kv(obj) {
 }
 
 function runOverview(run, body) {
-  const sys = run.system || {};
-  const git = sys.git || {};
-  const gpus = ((sys.gpu || {}).nvidia || {}).devices || [];
-  const trace = run.status_meta && (run.status_meta.trace || run.status_meta.message);
-  put(body, 
-    run.alerts.length ? h("div", {}, h("h2", { style: "margin-top:0" }, "Alerts"), h("div", { class: "card tablewrap" }, h("table", {}, h("tbody", {},
-      run.alerts.map((a) => h("tr", {}, h("td", { class: "muted" }, new Date(a.time).toLocaleString()),
-        h("td", {}, h("b", {}, a.level)), h("td", {}, a.title), h("td", {}, a.body))))))) : null,
-    trace ? h("div", {}, h("h2", {}, "Exit"), h("div", { class: "card pad" }, h("pre", {}, trace))) : null,
-    h("div", { class: "cols", style: "margin-top:14px" },
-      h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Run"), kv({
-        id: run.id, project: run.project, status: run.stalled ? "FAILED (no heartbeat; resumes if the client returns)" : run.status,
-        started: new Date(run.created_at).toLocaleString(),
-        finished: run.finished_at ? new Date(run.finished_at).toLocaleString() : null,
-        duration: runDuration(run), series: run.series.length, "log lines": run.log_lines,
-      })),
-      h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Config"),
-        run.config && Object.keys(run.config).length ? kv(run.config) : h("span", { class: "muted" }, "No config was passed to mlop.init().")),
-      h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Machine"), kv({
-        host: (sys.platform || {}).node, os: [(sys.platform || {}).system, (sys.platform || {}).release].filter(Boolean).join(" "),
-        arch: (sys.platform || {}).machine,
-        cpu: sys.cpu ? `${sys.cpu.physical || "?"} cores / ${sys.cpu.virtual || "?"} threads` : null,
-        memory: sys.memory ? bytes(sys.memory.virt) : null,
-        gpu: gpus.length ? gpus.map((g) => g.name).join(", ") : null,
-        command: ((sys.process || {}).cmdline || []).join(" "),
-      })),
-      git.commit ? h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Git"), kv({
-        branch: git.branch, commit: git.commit, dirty: git.dirty ? "yes, uncommitted changes" : "no", remote: git.url,
-      })) : null),
-    git.diff && git.diff.head ? h("div", {}, h("h2", {}, "Uncommitted changes"), h("div", { class: "logs" }, h("pre", {}, git.diff.head))) : null,
-    sys.requirements ? h("details", { style: "margin-top:20px" }, h("summary", { class: "muted" }, `${sys.requirements.length} Python packages`),
-      h("div", { class: "logs", style: "margin-top:8px" }, h("pre", {}, sys.requirements.slice().sort().join("\n")))) : null);
+  let rendered = "";
+  const formatDiff = (diff) => {
+    if (!diff || typeof diff !== "object") return "";
+    return Object.entries(diff)
+      .map(([k, v]) => (v && typeof v === "object" && "to" in v ? `${k}: ${JSON.stringify(v.from)} → ${JSON.stringify(v.to)}` : `${k}: ${JSON.stringify(v)}`))
+      .join(", ");
+  };
+  const render = (run) => {
+    const key = JSON.stringify({
+      status: run.status, stalled: run.stalled, finished_at: run.finished_at,
+      series: run.series.length, log_lines: run.log_lines, alerts: run.alerts,
+      config: run.config, system: run.system, status_meta: run.status_meta,
+      resumes: run.resumes, client_id: run.client_id,
+    });
+    if (key === rendered) return;
+    rendered = key;
+    const sys = run.system || {};
+    const git = sys.git || {};
+    const gpus = ((sys.gpu || {}).nvidia || {}).devices || [];
+    const trace = run.status_meta && (run.status_meta.trace || run.status_meta.message);
+    const resumes = Array.isArray(run.resumes) ? run.resumes : [];
+    put(body,
+      run.alerts.length ? h("div", {}, h("h2", { style: "margin-top:0" }, "Alerts"), h("div", { class: "card tablewrap" }, h("table", {}, h("tbody", {},
+        run.alerts.map((a) => h("tr", {}, h("td", { class: "muted" }, new Date(a.time).toLocaleString()),
+          h("td", {}, h("b", {}, a.level)), h("td", {}, a.title), h("td", {}, a.body))))))) : null,
+      resumes.length ? h("div", {}, h("h2", { style: run.alerts.length ? "" : "margin-top:0" }, "Resumes"), h("div", { class: "card tablewrap" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Time"), h("th", {}, "Previous status"), h("th", {}, "Rewind step"), h("th", {}, "Host"), h("th", {}, "Config changes"))),
+        h("tbody", {}, resumes.map((r) => h("tr", {},
+          h("td", { class: "muted" }, new Date(r.time).toLocaleString()),
+          h("td", {}, r.previous_status || ""),
+          h("td", { class: "num" }, r.rewind_step != null ? fmtStep(r.rewind_step) : "–"),
+          h("td", { class: "muted" }, r.host || ""),
+          h("td", { class: "mono clip" }, formatDiff(r.config_diff)))))))) : null,
+      trace ? h("div", {}, h("h2", {}, "Exit"), h("div", { class: "card pad" }, h("pre", {}, trace))) : null,
+      h("div", { class: "cols", style: "margin-top:14px" },
+        h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Run"), kv({
+          id: run.id, "client id": run.client_id, project: run.project,
+          status: run.stalled ? "FAILED (no heartbeat; resumes if the client returns)" : run.status,
+          started: new Date(run.created_at).toLocaleString(),
+          finished: run.finished_at ? new Date(run.finished_at).toLocaleString() : null,
+          duration: runDuration(run), series: run.series.length, "log lines": run.log_lines,
+          resumes: resumes.length || null,
+        })),
+        h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Config"),
+          run.config && Object.keys(run.config).length ? kv(run.config) : h("span", { class: "muted" }, "No config was passed to mlop.init().")),
+        h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Machine"), kv({
+          host: (sys.platform || {}).node, os: [(sys.platform || {}).system, (sys.platform || {}).release].filter(Boolean).join(" "),
+          arch: (sys.platform || {}).machine,
+          cpu: sys.cpu ? `${sys.cpu.physical || "?"} cores / ${sys.cpu.virtual || "?"} threads` : null,
+          memory: sys.memory ? bytes(sys.memory.virt) : null,
+          gpu: gpus.length ? gpus.map((g) => g.name).join(", ") : null,
+          command: ((sys.process || {}).cmdline || []).join(" "),
+        })),
+        git.commit ? h("div", { class: "card pad" }, h("h2", { style: "margin-top:0" }, "Git"), kv({
+          branch: git.branch, commit: git.commit, dirty: git.dirty ? "yes, uncommitted changes" : "no", remote: git.url,
+        })) : null),
+      git.diff && git.diff.head ? h("div", {}, h("h2", {}, "Uncommitted changes"), h("div", { class: "logs" }, h("pre", {}, git.diff.head))) : null,
+      sys.requirements ? h("details", { style: "margin-top:20px" }, h("summary", { class: "muted" }, `${sys.requirements.length} Python packages`),
+        h("div", { class: "logs", style: "margin-top:8px" }, h("pre", {}, sys.requirements.slice().sort().join("\n")))) : null);
+  };
+  render(run);
+  return { update: (next) => render(next) };
 }
 
 let revealed = null;  // the secret of a key just created or rotated

@@ -109,32 +109,58 @@ class Op:
         self.settings = settings
         self._monitor = OpMonitor(op=self)
 
+        self._step = 0
         if self.settings.mode == "noop":
             self.settings.disable_iface = True
             self.settings.disable_store = True
+            self.settings._op_id = self.settings._request_id
+            if self.settings._resume_step is not None:
+                self._step = self.settings._resume_step
         else:
             # TODO: set up tmp dir
             login(settings=self.settings)
             if self.settings._sys == {}:
                 self.settings._sys = System(self.settings)
             tmp_iface = ServerInterface(config=config, settings=settings)
-            r = tmp_iface._post_v1(
-                self.settings.url_start,  # create-run
-                tmp_iface.headers,
-                make_compat_start_v1(
-                    self.config, self.settings, self.settings._sys.get_info()
-                ),
-                client=tmp_iface.client_api,
-            )
+            try:
+                r = tmp_iface._post_v1(
+                    self.settings.url_start,  # create-run
+                    tmp_iface.headers,
+                    make_compat_start_v1(
+                        self.config, self.settings, self.settings._sys.get_info()
+                    ),
+                    client=tmp_iface.client_api,
+                )
+            finally:
+                tmp_iface.client.close()
+                tmp_iface.client_storage.close()
+                tmp_iface.client_api.close()
             if r is None:
                 why = getattr(tmp_iface, "last_rejection", None)
+                action = "resume" if self.settings._resume == "must" else "create"
                 raise RuntimeError(
-                    f"could not create a run on {self.settings.url_base()}"
+                    f"could not {action} a run on {self.settings.url_base()}"
                     + (f": {why}" if why else "; see the log lines above for the server's response")
                 )
-            self.settings.url_view = r.json()["url"]
-            self.settings._op_id = r.json()["runId"]
-            logger.info(f"{tag}: started run {str(self.settings._op_id)}")
+            data = r.json()
+            self.settings.url_view = data["url"]
+            self.settings._op_id = data["runId"]
+            if data.get("projectName"):
+                self.settings.project = data["projectName"]
+            if data.get("runName"):
+                self.settings._op_name = data["runName"]
+            self.settings._resumed = bool(data.get("resumed", False))
+            if data.get("clientId") is not None:
+                self.settings._client_id = data["clientId"]
+            if self.settings._resumed and data.get("config") is not None:
+                self.config = data["config"]
+            if self.settings._resumed:
+                if self.settings._resume_step is not None:
+                    self._step = self.settings._resume_step
+                elif data.get("lastStep") is not None:
+                    self._step = int(data["lastStep"])
+            verb = "resumed" if self.settings._resumed else "started"
+            logger.info(f"{tag}: {verb} run {str(self.settings._op_id)}")
 
             os.makedirs(f"{self.settings.get_dir()}/files", exist_ok=True)
             setup_logger(
@@ -147,20 +173,33 @@ class Op:
             )
 
         self._store = (
-            DataStore(config=config, settings=settings)
+            DataStore(config=self.config, settings=settings)
             if not settings.disable_store
             else None
         )
+        if (
+            self._store
+            and self.settings._resumed
+            and self.settings._resume_step is not None
+        ):
+            self._store.rewind(self.settings._resume_step)
         self._iface = (
-            ServerInterface(config=config, settings=settings)
+            ServerInterface(config=self.config, settings=settings)
             if not settings.disable_iface
             else None
         )
-        self._step = 0
         self._queue = queue.Queue()
         self._drained = threading.Event()
         self._drained.set()
         atexit.register(self.finish)
+
+    @property
+    def id(self):
+        return self.settings._op_id
+
+    @property
+    def resumed(self) -> bool:
+        return bool(self.settings._resumed)
 
     def start(self) -> None:
         self._iface.start() if self._iface else None

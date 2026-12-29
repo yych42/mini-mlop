@@ -270,3 +270,30 @@ def test_http_and_cli_accept_a_project(two_projects, api, server):
         env={**os.environ, "MINI_MLOP_API_KEY": server.key},
     )
     assert out.stdout == "project,name\nalpha,a1\n", out.stderr
+
+
+def test_query_reads_client_id_and_resumes(api, server):
+    status, created = api.post(
+        "/api/runs/create",
+        {"projectName": "alpha", "runName": "r1", "runId": "cid-alpha", "resume": "allow"},
+    )
+    assert status == 200
+    rid = created["runId"]
+    api.post(f"/api/runs/{rid}/resume", {"resumeStep": 5, "config": {"lr": 0.001}})
+    api.post(
+        "/api/runs/create",
+        {"projectName": "beta", "runName": "r2", "runId": "cid-beta", "resume": "allow"},
+    )
+
+    sql = (
+        "SELECT id, client_id, json_extract(resumes, '$[0].rewind_step') AS step "
+        "FROM runs WHERE client_id IS NOT NULL ORDER BY id"
+    )
+    assert api.post("/api/query", {"sql": sql})[1]["rows"] == [
+        [rid, "cid-alpha", 5],
+        [rid + 1, "cid-beta", None],
+    ]
+    assert api.post("/api/query", {"sql": sql, "project": "alpha"})[1]["rows"] == [
+        [rid, "cid-alpha", 5],
+    ]
+

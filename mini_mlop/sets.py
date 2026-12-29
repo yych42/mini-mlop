@@ -31,6 +31,12 @@ class Settings:
     _op_name: str = None
     _op_id: int = None
     _op_status: int = -1
+    _request_id: Union[int, str, None] = None
+    _client_id: Union[str, None] = None
+    _resume: Union[str, None] = None
+    _resume_step: Union[int, None] = None
+    _project_explicit: bool = False
+    _resumed: bool = False
 
     store_db: str = "store.db"
     store_table_num: str = "num"

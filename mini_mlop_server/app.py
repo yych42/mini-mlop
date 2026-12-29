@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, agent, live, llm, mcp
 from .query import QueryError, describe as describe_query
-from .store import ACCESS, Invalid, NotFound, Store
+from .store import ACCESS, Conflict, Invalid, NotFound, Store
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 COOKIE = "mini_mlop_session"
@@ -225,6 +225,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(404, str(e))
         except Invalid as e:
             self.send_error_json(400, str(e))
+        except Conflict as e:
+            self.send_error_json(409, str(e))
         except (BrokenPipeError, ConnectionError, socket.timeout):
             self.close_connection = True
         except Exception as e:  # keep serving; report without leaking internals
@@ -711,31 +713,58 @@ def slug(h):
     h.send_json({"organization": {"slug": "mini-mlop"}, "version": __version__})
 
 
+def _start_reply(h, res):
+    run_id = res["run_id"]
+    if res["resumed"]:
+        if res["rewind_step"] is not None:
+            h.tell(run_id, "rewind", step=res["rewind_step"])
+        else:
+            h.tell(run_id, "run")
+            h.tell(run_id, "logs")
+    else:
+        h.tell(run_id, "run")
+    out = {
+        "runId": run_id,
+        "projectName": res["project"],
+        "runName": res["name"],
+        "organizationSlug": "mini-mlop",
+        "url": f"{h.base_url()}/runs/{run_id}",
+        "resumed": res["resumed"],
+        "lastStep": res["last_step"],
+    }
+    if res["client_id"] is not None:
+        out["clientId"] = res["client_id"]
+    if res["config"] is not None:
+        out["config"] = res["config"]
+    if res["rewind_step"] is not None:
+        out["rewindStep"] = res["rewind_step"]
+        out["rewound"] = res["rewound"]
+    h.send_json(out)
+
+
 @route("POST", "/api/runs/create", need="write")
 def runs_create(h):
     b = h.read_json()
-    if h.scope is not None and b.get("projectName") != h.scope:
-        raise HTTPError(
-            403,
-            f"this API key can only log to the project {h.scope!r}; "
-            f"pass project={h.scope!r} or use a different key",
-        )
-    run_id = h.store.create_run(
-        b.get("projectName"),
-        b.get("runName"),
+    project = b.get("projectName")
+    if h.scope is not None and project != h.scope:
+        if not (project is None and b.get("resume") in ("allow", "must")):
+            raise HTTPError(
+                403,
+                f"this API key can only log to the project {h.scope!r}; "
+                f"pass project={h.scope!r} or use a different key",
+            )
+    res = h.store.create_or_resume_run(
+        project=project,
+        name=b.get("runName"),
+        run_id=b.get("runId"),
+        resume=b.get("resume"),
+        resume_step=b.get("resumeStep"),
         config=b.get("config"),
         system=b.get("systemMetadata"),
         settings=b.get("loggerSettings"),
+        scope=h.scope,
     )
-    h.tell(run_id, "run")
-    h.send_json(
-        {
-            "runId": run_id,
-            "projectName": b.get("projectName"),
-            "organizationSlug": "mini-mlop",
-            "url": f"{h.base_url()}/runs/{run_id}",
-        }
-    )
+    _start_reply(h, res)
 
 
 @route("POST", "/api/runs/status/update", need="write")
@@ -947,6 +976,20 @@ def run_stop(h, run_id):
     h.store.cancel_run(run_id)
     h.tell(run_id, "run")
     h.send_json({"ok": True})
+
+
+@route("POST", "/api/runs/<run_id>/resume", need="write")
+def run_resume(h, run_id):
+    run_id = h.run(run_id)
+    b = h.read_json()
+    res = h.store.resume_run(
+        run_id,
+        resume_step=b.get("resumeStep"),
+        config=b.get("config"),
+        system=b.get("systemMetadata"),
+        settings=b.get("loggerSettings"),
+    )
+    _start_reply(h, res)
 
 
 @route("GET", "/api/runs/<run_id>/metrics")

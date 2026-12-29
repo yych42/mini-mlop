@@ -60,6 +60,23 @@ class DataStore:
         self._drained.clear()
         self._queue.put((num, data, file, timestamp, step))
 
+    def rewind(self, step: int) -> None:
+        with self._lock:
+            self.conn.execute("BEGIN")
+            try:
+                self.cursor.execute(
+                    f"DELETE FROM {self.settings.store_table_num} WHERE step > ?",
+                    (step,),
+                )
+                self.cursor.execute(
+                    f"DELETE FROM {self.settings.store_table_file} WHERE step > ?",
+                    (step,),
+                )
+                self.conn.commit()
+            except Exception as e:
+                self.conn.rollback()
+                logger.error("%s: failed to rewind local store: %s", tag, e)
+
     def stop(self):
         self._drained.wait()
         self._stop_event.set()

@@ -81,6 +81,7 @@ def test_read_keys_cannot_change_anything(team, who):
     assert k.post("/api/runs/status/update", {"runId": a, "status": "FAILED"})[0] == 403
     assert k.post("/files", {"files": []}, headers={"X-Run-Id": str(a)})[0] == 403
     assert k.post(f"/api/runs/{a}/stop")[0] == 403
+    assert k.post(f"/api/runs/{a}/resume")[0] == 403
     assert k.delete(f"/api/runs/{a}")[0] == 403
     # ... but they can look
     assert k.get(f"/api/runs/{a}")[1]["status"] == "RUNNING"
@@ -112,12 +113,42 @@ def test_project_key_logs_only_to_its_project(team):
     assert k.post("/api/runs/trigger", {"runId": b})[0] == 404
     assert k.post("/files", {"files": []}, headers={"X-Run-Id": str(b)})[0] == 404
     assert k.post(f"/api/runs/{b}/stop")[0] == 404
+    assert k.post(f"/api/runs/{b}/resume", {"resumeStep": 1})[0] == 404
+    assert k.post("/api/runs/create", {"runId": b, "resume": "must"})[0] == 404
+    assert k.post("/api/runs/create", {"projectName": "alpha", "runId": b, "resume": "must"})[0] == 404
+    assert k.post("/api/runs/create", {"projectName": "beta", "runId": b, "resume": "must"})[0] == 403
+    # Under resume="allow", another project's numeric runId is invisible and creates in alpha without touching beta.
+    status, created_allow = k.post(
+        "/api/runs/create",
+        {"projectName": "alpha", "runName": "a-allow", "runId": b, "resume": "allow", "resumeStep": 0},
+    )
+    assert status == 200 and created_allow["resumed"] is False and created_allow["runId"] != b
+    assert k.delete(f"/api/runs/{created_allow['runId']}")[0] == 200
+    # Under resume="never", another project's numeric runId does not leak 409 Conflict.
+    assert k.post(
+        "/api/runs/create",
+        {"projectName": "alpha", "runName": "a-never", "runId": b, "resume": "never"},
+    )[0] == 400
     assert k.delete(f"/api/runs/{b}")[0] == 404
     assert team["admin"].get(f"/api/runs/{b}")[1]["status"] == "RUNNING", "beta untouched"
     assert team["admin"].get(f"/api/runs/{b}/metrics?name=loss")[1]["loss"]["count"] == 5
-    # within its project it can stop and delete
+    # within its project it can stop, resume/rewind, and delete
     assert k.post(f"/api/runs/{new}/stop")[0] == 200
+    status, resumed = k.post(f"/api/runs/{new}/resume", {"resumeStep": 1})
+    assert status == 200 and resumed["resumed"] is True and resumed["runId"] == new
+    assert k.get(f"/api/runs/{new}/metrics?name=loss")[1]["loss"]["x"] == [0, 1]
+    assert k.post("/api/runs/create", {"runId": new, "resume": "must"})[0] == 200
     assert k.delete(f"/api/runs/{new}")[0] == 200
+    # client_id in another project does not leak or collide with alpha
+    assert team["admin"].post(
+        "/api/runs/create",
+        {"projectName": "beta", "runName": "b-cid", "runId": "shared-cid"},
+    )[0] == 200
+    status, created = k.post(
+        "/api/runs/create",
+        {"projectName": "alpha", "runName": "a-cid", "runId": "shared-cid", "resume": "allow"},
+    )
+    assert status == 200 and created["resumed"] is False and created["projectName"] == "alpha"
 
 
 @pytest.mark.parametrize("who", ["alpha_write", "alpha_read"])

@@ -71,6 +71,31 @@ few seconds, so `try/finally` cleanup runs and buffered data is still uploaded.
 `run.alert(..., url="https://hooks.slack.com/…", remote=False)` posts to a Slack- or
 Discord-style webhook directly from the client instead of storing the alert on the server.
 
+## Resuming a run
+
+To continue logging into an existing run after a crash, reboot, or multi-stage training job, pass
+its `id` and `resume`:
+
+```python
+# Resume a specific run by its server-assigned id, rewinding past checkpoint-75
+run = mlop.init(project="mnist", id=saved_run_id, resume="must", resume_step=75)
+
+# Or use a stable caller-chosen string id so initial launch and restarts share one call
+run = mlop.init(project="mnist", id="exp-seed-42", resume="allow", resume_step=last_ckpt_step)
+```
+
+- `resume="must"` requires an existing run (raises if missing); `resume="allow"` (or `resume=True`)
+  resumes if found and creates a new run otherwise; `resume="never"` (default) refuses to reuse an
+  existing `id`.
+- `resume_step=N` atomically discards non-system metrics, tables/histograms, and uploaded files
+  logged at `step > N` before continuing, and initializes the auto-increment step counter at `N` (so
+  the next `run.log(...)` logs step `N + 1`). Console logs remain append-only with a resume marker,
+  and wall-clock `sys/*` metrics stay continuous.
+- Re-logging an already-present scalar metric step overwrites the previous value for that step
+  instead of creating jagged duplicates.
+- `run.id` returns the server-assigned run id, and `run.resumed` indicates whether an existing run
+  was reattached.
+
 ## Integrations
 
 ```python
